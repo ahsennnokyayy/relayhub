@@ -482,7 +482,7 @@ Faz 2 raporu    (her grup modülü bitince kendi bölümünü yazar) ..... [====
 | M2 | **6 Aralık Paz** | Lider | `database.py`, `security.py`, `reliability.py` PR'ları birleşti, testleri geçiyor |
 | M3 | **9 Aralık Çar** | Lider | `server.py` + `client_net.py` birleşti; terminalden 2 istemci mesajlaşıyor |
 | M4 | **11 Aralık Cum** | Lider | GUI gerçek sunucuya bağlı; 3 kişi aynı bilgisayarda mesajlaşıyor; tüm unit testler (≥23) geçiyor |
-| M5 | **12–14 Aralık** (en geç 14 Pzt) | Herkes | **LAN test günü:** en az 3 bilgisayar aynı Wi-Fi'de, stres testi + grafikler, R3–R6, S1–S6, Wireshark |
+| M5 | **12–14 Aralık** (en geç 14 Pzt) | **LAN test sorumlusu: ______** + tüm gruplar, bkz. Bölüm 7 | **LAN test günü:** en az 3 bilgisayar aynı Wi-Fi'de, stres testi + grafikler, R3–R6, S1–S6, Wireshark |
 | M6 | **15 Aralık Sal** | Lider | **Kod dondurma:** yeni özellik yok, sadece hata düzeltme. Her grubun rapor bölümü taslak olarak hazır |
 | M7 | **16 Aralık Çar** | Lider | **KOD TESLİMİ** (repo linki veya zip, hocanın istediği şekilde) |
 | M8 | **17 Aralık Per** | Lider | Rapor birleştirildi, tablo/şekil numaraları ve referanslar kontrol edildi |
@@ -528,13 +528,35 @@ Faz 1 raporunda "23 test geçti" diye geçmiş zamanla yazıldı. Faz 2'de bu sa
 - [ ] Birleştirme sırasına göre PR'ları birleştir. Her birleştirmeden sonra `python -m unittest discover tests` çalıştır.
 - [ ] Kendi bilgisayarında sunucu + 2 istemci açıp "duman testi" yap: kayıt, giriş, genel mesaj, özel mesaj, çıkış.
 
-**LAN test günü (12–14 Aralık, ekip ortak bir gün seçer)**
-- [ ] Bir bilgisayar sunucu olur; Windows Güvenlik Duvarı'nda 5000/TCP gelen bağlantıya izin verilir (sadece Özel ağ profili).
-- [ ] Sırayla: Grup 5 demo → Grup 1 stres testi ve E1–E4 deneyleri → Grup 3 R3–R6 → Grup 2 S1–S6 ve Wireshark.
-- [ ] Tüm CSV, PNG ve pcapng dosyaları ortak Drive klasörüne.
+**LAN test günü (12–14 Aralık)** — yürütmeyi **LAN test sorumlusu** yapar (Bölüm 7). Liderin işi:
+- [ ] Ortak Drive klasörünü açıp linkini gruba atmak (`LAN-Test-Sonuclari`)
+- [ ] Test bitince her grubun dosyalarının klasörde olduğunu kontrol etmek
+- [ ] (Önerilir) Demo kısmını izlemek; sunumda hoca soru sorabilir
 
 **Faz 2 raporu**
 - [ ] Bölüm sahipleri: G1 → DB uygulaması + performans sonuçları (RDT 3.0 formülleri, 3 grafik) · G2 → güvenlik uygulaması + S1–S6 sonuçları + TLS · G3 → reliability uygulaması + R1–R6 sonuçları · G4 → sunucu mimarisi (gerçekleşen hali) · G5 → arayüz + kullanım kılavuzu + ekran görüntüleri · Lider → giriş, entegrasyon, sonuç, Faz 1'den sapmalar.
 - [ ] **Faz 1'den sapmalar bölümü** mutlaka yazılmalı (hoca bunu sorar): REGISTER'ın LOGIN içinde olması, şifrenin istemcide değil sunucuda hash'lenmesi, `--test-mode`, `KICKED` kuralı, `created_at` sütunu.
 - [ ] Member Sheet: her üyenin satırına commit sayısı ve PR linki.
 - [ ] Faz 1 Chapter 2'deki [7] ve [8] referanslarının gerçek olup olmadığını IEEE Xplore'da kontrol ettir. Bulunamazsa gerçek makalelerle değiştir.
+
+---
+
+## 7. LAN Test Günü (12–14 Aralık)
+
+**Sorumlu: ______ (ekip belirleyecek).** Tarihi gruba sorup belirler, gün boyunca sırayı yönetir, sonuçların toplandığını kontrol eder.
+
+**Gerekenler:** En az 3 laptop, hepsi aynı Wi-Fi'de (okul ağı port engelliyorsa birinin telefon hotspot'u), repo'nun main'deki son hali her laptopta, şarj aletleri.
+
+| Sıra | Ne | Kim | Çıktı (Drive'a) |
+|---|---|---|---|
+| 0 | Sunucu laptopunu hazırla: `sunucuyu_baslat.bat`, Windows Güvenlik Duvarı'nda 5000/TCP izni (sadece **Özel** ağ), sunucunun yazdığı IP'yi herkese söyle | **G4: Elif & Erva** | `server.log` (gün sonunda) |
+| 1 | 3 laptoptan bağlanıp genel + özel mesaj, ⏳/✓/✗ durumları, Türkçe karakter/emoji | **G5: Beyza & Beyzanur** | Ekran görüntüleri (rapora girecek) |
+| 2 | Stres testi ve deneyler E1–E4 (sunucu `--test-mode` ile yeniden açılır), ardından grafikler | **G1: Nurevşan & Talha** | `results/*.csv`, 3 PNG grafik |
+| 3 | R3–R6: Wi-Fi kapatma, sunucu yeniden başlatma, istemciyi zorla kapatma, sunucu kapalıyken mesaj | **G3: Ece & Rana** | Doldurulmuş `tools/failure_checks.md` |
+| 4 | S1–S6 + Wireshark: TLS kapalı/açık karşılaştırma ekran görüntüsü | **G2: Zeynep Selin & Damla** | Script çıktıları, `.pcapng`, 2 Wireshark görüntüsü |
+| 5 | Sunucu normal modda yeniden açılır, son bir genel demo | **G4 + G5** | — |
+
+**Kurallar**
+- Bir test başarısız olursa **düzeltmeye o gün uğraşılmaz.** Sonuç olduğu gibi yazılır, ilgili gruba issue açılır, 15 Aralık'ta düzeltilip sadece o test tekrarlanır.
+- Sunucu loglarını G4 gün sonunda Drive'a yükler (R3 süreleri buradan okunur).
+- LAN test sorumlusu gün sonunda gruba kısa bir özet atar: "Geçen / kalan testler ve kimde ne eksik".
