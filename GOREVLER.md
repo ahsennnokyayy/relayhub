@@ -482,7 +482,7 @@ Faz 2 raporu    (her grup modülü bitince kendi bölümünü yazar) ..... [====
 | M2 | **6 Aralık Paz** | Lider | `database.py`, `security.py`, `reliability.py` PR'ları birleşti, testleri geçiyor |
 | M3 | **9 Aralık Çar** | Lider | `server.py` + `client_net.py` birleşti; terminalden 2 istemci mesajlaşıyor |
 | M4 | **11 Aralık Cum** | Lider | GUI gerçek sunucuya bağlı; 3 kişi aynı bilgisayarda mesajlaşıyor; tüm unit testler (≥23) geçiyor |
-| M5 | **12–14 Aralık** (en geç 14 Pzt) | **Talha** (sorumlu) + tüm gruplar, bkz. Bölüm 7 | **LAN test günü:** en az 3 bilgisayar aynı Wi-Fi'de, stres testi + grafikler, R3–R6, S1–S6, Wireshark |
+| M5 | **12–14 Aralık** (en geç 14 Pzt) | **LAN test sorumlusu: ______** + tüm gruplar, bkz. Bölüm 7 | **LAN test günü:** en az 3 bilgisayar aynı Wi-Fi'de, stres testi + grafikler, R3–R6, S1–S6, Wireshark |
 | M6 | **15 Aralık Sal** | Lider | **Kod dondurma:** yeni özellik yok, sadece hata düzeltme. Her grubun rapor bölümü taslak olarak hazır |
 | M7 | **16 Aralık Çar** | Lider | **KOD TESLİMİ** (repo linki veya zip, hocanın istediği şekilde) |
 | M8 | **17 Aralık Per** | Lider | Rapor birleştirildi, tablo/şekil numaraları ve referanslar kontrol edildi |
@@ -528,7 +528,7 @@ Faz 1 raporunda "23 test geçti" diye geçmiş zamanla yazıldı. Faz 2'de bu sa
 - [ ] Birleştirme sırasına göre PR'ları birleştir. Her birleştirmeden sonra `python -m unittest discover tests` çalıştır.
 - [ ] Kendi bilgisayarında sunucu + 2 istemci açıp "duman testi" yap: kayıt, giriş, genel mesaj, özel mesaj, çıkış.
 
-**LAN test günü (12–14 Aralık)** — yürütmeyi **Talha** yapar (Bölüm 7). Liderin işi:
+**LAN test günü (12–14 Aralık)** — yürütmeyi **LAN test sorumlusu** yapar (Bölüm 7). Liderin işi:
 - [ ] Ortak Drive klasörünü açıp linkini gruba atmak (`LAN-Test-Sonuclari`)
 - [ ] Test bitince her grubun dosyalarının klasörde olduğunu kontrol etmek
 - [ ] (Önerilir) Demo kısmını izlemek; sunumda hoca soru sorabilir
@@ -543,7 +543,7 @@ Faz 1 raporunda "23 test geçti" diye geçmiş zamanla yazıldı. Faz 2'de bu sa
 
 ## 7. LAN Test Günü (12–14 Aralık)
 
-**Sorumlu: Muhammed Talha Akın (G1).** Tarihi gruba sorup belirler, gün boyunca sırayı yönetir, sonuçların toplandığını kontrol eder.
+**Sorumlu: ______ (ekip belirleyecek).** Tarihi gruba sorup belirler, gün boyunca sırayı yönetir, sonuçların toplandığını kontrol eder.
 
 **Gerekenler:** En az 3 laptop, hepsi aynı Wi-Fi'de (okul ağı port engelliyorsa birinin telefon hotspot'u), repo'nun main'deki son hali her laptopta, şarj aletleri.
 
@@ -559,4 +559,4 @@ Faz 1 raporunda "23 test geçti" diye geçmiş zamanla yazıldı. Faz 2'de bu sa
 **Kurallar**
 - Bir test başarısız olursa **düzeltmeye o gün uğraşılmaz.** Sonuç olduğu gibi yazılır, ilgili gruba issue açılır, 15 Aralık'ta düzeltilip sadece o test tekrarlanır.
 - Sunucu loglarını G4 gün sonunda Drive'a yükler (R3 süreleri buradan okunur).
-- Talha gün sonunda gruba kısa bir özet atar: "Geçen / kalan testler ve kimde ne eksik".
+- LAN test sorumlusu gün sonunda gruba kısa bir özet atar: "Geçen / kalan testler ve kimde ne eksik".
