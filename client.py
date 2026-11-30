@@ -4,9 +4,12 @@ Owner: Group 5 (Beyza Aksöz & Beyzanur Çevik)
 Contract: PROTOKOL.md section 6.5 (events from ClientConnection), GOREVLER.md tasks 5A-5D.
 
 Usage:
-    python client.py
+    python client.py [--host 127.0.0.1] [--port 5000] [--user ayse]
+    (or double-click istemciyi_baslat.bat; demo_baslat.bat opens 3 clients)
+The options only pre-fill the login form; the password is always typed by the user.
 """
 
+import argparse
 import queue
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -24,7 +27,7 @@ def format_message_line(pkt, me):
 class LoginWindow:
     """Server IP, port, username, password, TLS option; Login and Register buttons."""
 
-    def __init__(self, root, on_success):
+    def __init__(self, root, on_success, host="127.0.0.1", port=DEFAULT_PORT, username=""):
         raise NotImplementedError("Group 5")
 
 
@@ -43,7 +46,17 @@ class ChatWindow:
         raise NotImplementedError("Group 5")
 
 
+def parse_args(argv=None):
+    """Optional values used to pre-fill the login window."""
+    parser = argparse.ArgumentParser(description="RelayHub chat client")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--user", default="")
+    return parser.parse_args(argv)
+
+
 def main():
+    args = parse_args()
     raise NotImplementedError("Group 5")
 
 

@@ -11,7 +11,7 @@ Komut satırı bilmek gerekmiyor; her şey GitHub web sitesi ve **GitHub Desktop
 1. github.com → sağ üstte **+** → **New repository**
 2. Repository name: `relayhub`
 3. Description: `COME413 Group 10 — Simple Chat Application (Phase 2)`
-4. **Private** seç. (Dosyalarda üyelerin isimleri var.)
+4. **Public** (repo herkese açık; sadece eklenen üyeler kod yükleyebilir).
 5. "Add a README", ".gitignore" ve "license" seçeneklerinin **hepsini boş bırak** (bizde zaten var).
 6. **Create repository**
 
@@ -33,9 +33,8 @@ Komut satırı bilmek gerekmiyor; her şey GitHub web sitesi ve **GitHub Desktop
 3. İşaretle: **Require a pull request before merging** → **Require approvals: 1**
 4. Kaydet.
 
-> ⚠️ **Ücretsiz hesapta private repolarda bu kural uygulanmaz.** İki çözüm:
-> - **Önerilen:** education.github.com/pack adresinden **GitHub Student Developer Pack** başvurusu yap (okul e-postasıyla, ücretsiz GitHub Pro verir; onay birkaç gün sürebilir).
-> - Onay gelene kadar kural yazılı kalır: "main'e doğrudan kimse yazmaz, sadece PR". Lider bunu takip eder.
+> ✅ Repo **Public** olduğu için bu kural ücretsiz hesapta da çalışır. Herkes, lider dahil, main'e sadece PR ile yazar.
+> Herkese açık repoya **şifre, `.pem` anahtarı, okul numarası veya telefon numarası yüklemeyin.**
 
 ### A5. Görev panosu — ekran görüntüsündeki "Create project" penceresi
 GitHub **Projects**, her görevin bir kart olduğu bir Trello panosu gibi çalışır. "Kim neyi yaptı, ne bitti?" sorusuna buradan cevap verilir ve Member Sheet için de kanıt olur.

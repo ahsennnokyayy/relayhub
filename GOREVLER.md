@@ -70,6 +70,10 @@ relayhub/
 ├── client_net.py          # Grup 3
 ├── server.py              # Grup 4
 ├── client.py              # Grup 5
+├── sunucuyu_baslat.bat    # çift tıkla: sunucu
+├── istemciyi_baslat.bat   # çift tıkla: sohbet penceresi
+├── demo_baslat.bat        # çift tıkla: sunucu + 3 pencere (sunum)
+├── testleri_calistir.bat  # çift tıkla: tüm testler
 ├── tests/
 │   ├── test_protocol.py   # Grup 2
 │   ├── test_security.py   # Grup 2
@@ -426,8 +430,28 @@ GUI'yi test etmek zor olduğu için mantık ayrı fonksiyonlara çıkarılır ve
 1. `format_message_line(pkt, me)` doğru metni üretiyor.
 2. Olay işleyici (`handle_event`) sahte olaylarla doğru konuşma sözlüğünü güncelliyor ve aynı `msg_id`'yi iki kez eklemiyor. (Bunu `tests/test_client_logic.py` olarak ekleyin.)
 
-**Grup 5 Bitti Sayılır:** 3 kişi aynı anda grup ve özel mesajlaşabiliyor · arayüz hiçbir durumda donmuyor (sunucu kapatıldığında da) · README'yi ilk kez okuyan biri tek başına kurup çalıştırabiliyor.
-**Önerilen bölüşüm:** A → 5A + 5C · B → 5B + 5D
+#### 5E. Kolay çalıştırma: `.bat` dosyaları ve Windows `.exe` (15 Aralık)
+Repoda hazır başlatma dosyaları var (lider ekledi). Grup 5 bunların **gerçek kodla çalıştığını** doğrular:
+
+| Dosya | Ne yapar |
+|---|---|
+| `sunucuyu_baslat.bat` | Sunucuyu açar (`--test-mode` gibi parametreler aynen aktarılır) |
+| `istemciyi_baslat.bat` | Sohbet penceresini açar |
+| `demo_baslat.bat` | Sunucu + 3 sohbet penceresi (ali, ayse, mehmet önceden yazılı). **Sunum için** |
+| `testleri_calistir.bat` | Tüm unit testleri çalıştırır |
+
+`client.py` şu parametreleri kabul etmeli ve giriş formunu bunlarla **önceden doldurmalı** (şifre asla parametreyle verilmez): `--host`, `--port`, `--user`. İskelette `parse_args()` hazır.
+
+**Python kurulu olmayan bilgisayar için `.exe` (hocanın bilgisayarı dahil):**
+1. Bir kez: `pip install pyinstaller`
+2. İstemci: `pyinstaller --onefile --windowed --name RelayHub client.py`
+3. Sunucu: `pyinstaller --onefile --console --name RelayHub-Server server.py`
+4. `dist/` klasöründe `RelayHub.exe` ve `RelayHub-Server.exe` oluşur. **Bunlar git'e eklenmez** (`.gitignore`'da var).
+5. GitHub'da repo → **Releases** → **Create a new release** → Tag: `v1.0` → iki `.exe` dosyası ek olarak yüklenir. Hoca ve ekip buradan indirir.
+6. Python'u olmayan başka bir bilgisayarda (veya Windows Sandbox'ta) **çift tıklayınca açıldığı** test edilir. Windows SmartScreen "tanınmayan uygulama" uyarısı verebilir: "Ek bilgi → Yine de çalıştır". Bu durum README'ye yazılır.
+
+**Grup 5 Bitti Sayılır:** 3 kişi aynı anda grup ve özel mesajlaşabiliyor · arayüz hiçbir durumda donmuyor (sunucu kapatıldığında da) · README'yi ilk kez okuyan biri tek başına kurup çalıştırabiliyor · `demo_baslat.bat` tek tıkla demo açıyor · `v1.0` release'inde iki `.exe` var.
+**Önerilen bölüşüm:** A → 5A + 5C + 5E · B → 5B + 5D
 
 ---
 

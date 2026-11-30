@@ -19,6 +19,11 @@ chat.db-shm
 results/*
 !results/.gitkeep
 
+# PyInstaller build output (exe files go to GitHub Releases, not git)
+build/
+dist/
+*.spec
+
 # Editors / OS
 .vscode/
 .idea/
