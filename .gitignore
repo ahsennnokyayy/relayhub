@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Runtime data
+chat.db
+chat.db-wal
+chat.db-shm
+*.log
+
+# TLS keys and certificates (never commit)
+*.pem
+*.key
+*.crt
+
+# Test outputs (shared via Drive, not git)
+results/*
+!results/.gitkeep
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
