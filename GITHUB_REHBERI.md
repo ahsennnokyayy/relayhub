@@ -27,11 +27,18 @@ Komut satırı bilmek gerekmiyor; her şey GitHub web sitesi ve **GitHub Desktop
 2. 10 üyenin GitHub kullanıcı adlarını tek tek ekle (WhatsApp'tan iste).
 3. Üyelere davet e-postası gider. **Kabul etmeden repoyu göremezler**, bunu WhatsApp'ta hatırlat.
 
-### A4. main dalını koru
-1. Repo → **Settings** → **Branches** → **Add branch ruleset** (veya "Add rule")
-2. Branch name pattern: `main`
-3. İşaretle: **Require a pull request before merging** → **Require approvals: 1**
-4. Kaydet.
+### A4. main dalını koru (kuruldu ✅)
+Repo → **Settings** → **Rules** → **Rulesets** → `protect-main` kuralı açık:
+- **Require a pull request before merging**, **1 onay** gerekli. PR'ı açan kişi kendi PR'ını onaylayamaz.
+- **Restrict updates**: main'i sadece **lider (repo sahibi)** güncelleyebilir, o da sadece PR birleştirerek. Yani **Merge butonunu sadece lider görür ve kullanır.**
+- Silme ve force push engelli.
+
+**Rol dağılımı:**
+| Adım | Kim | Ne yapar |
+|---|---|---|
+| PR açar | Kodu yazan üye | Kendi dalından main'e PR |
+| **Approve** | İnceleyen grup (G1→G2, G2→G3, G3→G4, G4→G5, G5→G1) | Kodu kontrol eder, onaylar |
+| **Merge** | Sadece lider | Aşağıdaki kontrol listesine bakar ve birleştirir |
 
 > ✅ Repo **Public** olduğu için bu kural ücretsiz hesapta da çalışır. Herkes, lider dahil, main'e sadece PR ile yazar.
 > Herkese açık repoya **şifre, `.pem` anahtarı, okul numarası veya telefon numarası yüklemeyin.**
@@ -81,6 +88,13 @@ GitHub **Projects**, her görevin bir kart olduğu bir Trello panosu gibi çalı
 
 ### A6. Lider olarak her gün (5 dakika)
 - **Pull requests** sekmesi: onay bekleyen veya onaylanmış PR var mı? Onaylı olanı **Merge pull request** → **Create a merge commit** ile birleştir. (Squash kullanma; herkesin commit'i ayrı görünsün, katkı kanıtı bu.)
+- **Merge'den önce lider kontrol listesi** (kod bilgisi gerekmez):
+  - [ ] PR'da yeşil **Approved** var mı? (Başka gruptan biri onaylamış olmalı)
+  - [ ] Açıklamada kapattığı issue yazıyor mu? (`Closes #7`)
+  - [ ] **Files changed** sekmesinde sadece o grubun kendi dosyaları mı değişmiş? Başka grubun dosyası değiştiyse sor.
+  - [ ] Açıklamada "testler geçti" yazıyor mu?
+  - [ ] Birleştirme sırasına uyuyor mu? `protocol` → `database` & `security` → `reliability` → `server` → `client_net` → `client` → `tools`
+  - [ ] Ekranda "This branch has conflicts" yazıyorsa **birleştirme**; PR sahibine "Update from main yapıp çakışmayı çöz" de.
 - **Projects** panosu: "In Progress"te 2 günden uzun kalan kart var mı? O kişiye sor.
 - **Insights → Contributors**: kim ne kadar commit atmış. Member Sheet'te kullanılacak.
 
