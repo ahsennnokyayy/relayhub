@@ -18,6 +18,8 @@ from protocol import (
     SALT_BYTES, SERVER_NAME, USERNAME_PATTERN,
 )
 
+_DUMMY_SALT = bytes(SALT_BYTES)
+
 
 def hash_password(password, salt=None):
     """Return (salt, hash) using PBKDF2-HMAC-SHA256."""
@@ -46,7 +48,22 @@ def validate_password(pw):
 
 def check_login(db, username, password, now=None):
     """Check credentials and apply the lockout rule. Return "OK", "LOGIN_FAIL" or "LOCKED"."""
-    raise NotImplementedError("Group 2")
+    now = time.time() if now is None else now
+    user = db.get_user(username)
+    if user is None:
+        verify_password(password, _DUMMY_SALT, b"")  # same cost as a real check
+        return "LOGIN_FAIL"
+    if user["lockout_until"] > now:
+        return "LOCKED"
+    if verify_password(password, user["salt"], user["password_hash"]):
+        db.update_login_status(username, 0, 0)
+        return "OK"
+    failed = user["failed_attempts"] + 1
+    if failed >= MAX_FAILED_LOGINS:
+        db.update_login_status(username, 0, now + LOCKOUT_SEC)
+        return "LOCKED"
+    db.update_login_status(username, failed, user["lockout_until"])
+    return "LOGIN_FAIL"
 
 
 def sanitize_text(text):
