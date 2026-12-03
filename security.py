@@ -18,33 +18,25 @@ from protocol import (
     SALT_BYTES, SERVER_NAME, USERNAME_PATTERN,
 )
 
-_HASH_NAME = "sha256"
-_USERNAME_RE = re.compile(USERNAME_PATTERN)
-
 
 def hash_password(password, salt=None):
     """Return (salt, hash) using PBKDF2-HMAC-SHA256."""
-    if salt is None:
-        salt = os.urandom(SALT_BYTES)
-    digest = hashlib.pbkdf2_hmac(
-        _HASH_NAME, password.encode("utf-8"), salt, PBKDF2_ITERATIONS
-    )
-    return salt, digest
+    salt = salt or os.urandom(SALT_BYTES)
+    pw_hash = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return salt, pw_hash
 
 
 def verify_password(password, salt, stored_hash):
     """Return True if the password matches the stored hash (constant time)."""
-    _, digest = hash_password(password, salt)
-    return hmac.compare_digest(digest, bytes(stored_hash))
+    _, pw_hash = hash_password(password, salt)
+    return hmac.compare_digest(pw_hash, stored_hash)
 
 
 def validate_username(name):
     """Return True if the username follows the naming rules."""
-    if not isinstance(name, str):
+    if not isinstance(name, str) or name.upper() == SERVER_NAME:
         return False
-    if name.upper() == SERVER_NAME.upper():
-        return False
-    return _USERNAME_RE.fullmatch(name) is not None
+    return re.fullmatch(USERNAME_PATTERN, name) is not None
 
 
 def validate_password(pw):
