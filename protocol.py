@@ -55,29 +55,64 @@ class ProtocolError(Exception):
 
 def new_msg_id():
     """Return a new unique message id (32 hex characters)."""
-    raise NotImplementedError("Group 2")
+    return uuid.uuid4().hex
 
 
 def now_hhmmss():
     """Return the current local time as HH:MM:SS."""
-    raise NotImplementedError("Group 2")
+    return time.strftime("%H:%M:%S")
 
 
 def make_packet(type, sender="", receiver="", payload="", msg_id="", timestamp=None):
     """Return a packet dict that always contains all six fields."""
-    raise NotImplementedError("Group 2")
+    return {
+        "type": type,
+        "sender": sender,
+        "receiver": receiver,
+        "timestamp": now_hhmmss() if timestamp is None else timestamp,
+        "payload": payload,
+        "msg_id": msg_id,
+    }
 
 
 def status_packet(code, text="", users=None):
     """Return a STATUS packet sent by the server."""
-    raise NotImplementedError("Group 2")
+    payload = {"code": code, "text": text, "users": list(users) if users else []}
+    return make_packet("STATUS", sender=SERVER_NAME, payload=payload)
 
 
 def encode_packet(pkt):
-    """Serialize a packet to one UTF-8 JSON line ending with a newline."""
-    raise NotImplementedError("Group 2")
+    """Serialize a packet to one UTF-8 JSON line ending with a newline.
+
+    Raises ProtocolError("LINE_TOO_LONG") if the line, without the trailing
+    newline, is longer than MAX_LINE_BYTES.
+    """
+    try:
+        body = json.dumps(pkt, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError("BAD_JSON", str(exc)) from exc
+    if len(body) > MAX_LINE_BYTES:
+        raise ProtocolError(
+            "LINE_TOO_LONG", f"packet is {len(body)} bytes, limit is {MAX_LINE_BYTES}"
+        )
+    return body + b"\n"
 
 
 def decode_line(line):
-    """Parse one line (bytes, without the newline) into a packet dict."""
-    raise NotImplementedError("Group 2")
+    """Parse one line (bytes, without the newline) into a packet dict.
+
+    Raises ProtocolError("LINE_TOO_LONG") for oversized lines and
+    ProtocolError("BAD_JSON") for invalid UTF-8, invalid JSON or non-object JSON.
+    """
+    line = line.rstrip(b"\r\n")
+    if len(line) > MAX_LINE_BYTES:
+        raise ProtocolError(
+            "LINE_TOO_LONG", f"line is {len(line)} bytes, limit is {MAX_LINE_BYTES}"
+        )
+    try:
+        pkt = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ProtocolError("BAD_JSON", str(exc)) from exc
+    if not isinstance(pkt, dict):
+        raise ProtocolError("BAD_JSON", "packet must be a JSON object")
+    return pkt
