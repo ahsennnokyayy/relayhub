@@ -6,6 +6,8 @@ Outputs: results/fig_latency.png, results/fig_throughput_util.png,
 
 L = packet_bytes x 8,  D_trans = L / R,  U_sender = D_trans / (RTT + D_trans) (stop-and-wait),
 Throughput = ACKed bytes x 8 / (last t_ack - first t_send)
+Every ACKed message counts in throughput; retransmitted ones (empty rtt_ms) are left out of
+the RTT statistics and U_sender.
 
 Input files are written by tools/stress_test.py: the RTT CSV (client, msg_id, packet_bytes,
 t_send, t_ack, rtt_ms) and, if present, its <name>_e2e.csv with end-to-end latencies
@@ -38,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from stress_test import (  # noqa: E402
     BITS_PER_BYTE, BITS_PER_MEGABIT, CSV_HEADER, E2E_HEADER, LOG_LEVELS, MODE_PIPELINE,
-    MODE_STOPWAIT, P95_FRACTION, describe, e2e_path, percentile, rdt_metrics,
+    MODE_STOPWAIT, describe, e2e_path, rdt_metrics,
 )
 
 log = logging.getLogger(__name__)
@@ -75,12 +77,14 @@ def read_rows(path, header):
 
 
 def load_csv(path):
-    """Return (client, packet_bytes, t_send, t_ack, rtt_ms) tuples from an RTT CSV."""
+    """Return (client, packet_bytes, t_send, t_ack, rtt_ms) tuples; empty rtt_ms becomes None."""
     rows = []
     for rec in read_rows(path, CSV_HEADER):
+        rtt_ms = float(rec["rtt_ms"]) if rec["rtt_ms"].strip() else None
         row = (rec["client"], int(rec["packet_bytes"]), float(rec["t_send"]),
-               float(rec["t_ack"]), float(rec["rtt_ms"]))
-        if not all(math.isfinite(v) for v in row[1:]) or row[1] <= 0 or row[4] < 0:
+               float(rec["t_ack"]), rtt_ms)
+        if (not all(math.isfinite(v) for v in row[1:4]) or row[1] <= 0
+                or (rtt_ms is not None and (not math.isfinite(rtt_ms) or rtt_ms < 0))):
             raise ValueError(f"{path}: invalid value in row {len(rows) + 2}")
         rows.append(row)
     if not rows:
@@ -99,22 +103,24 @@ def load_e2e(path):
 
 
 def compute_metrics(rows, e2e, link_bps=None, with_util=True):
-    """Return RTT, end-to-end and throughput statistics; D_trans and U_sender if requested."""
-    rtts = [row[4] for row in rows]
+    """Return RTT, end-to-end and throughput statistics; D_trans and U_sender if requested.
+
+    Throughput uses every ACKed row; RTT statistics use only rows with an rtt_ms value.
+    """
+    mean_rtt, p95_rtt, max_rtt = describe([row[4] for row in rows if row[4] is not None])
     acked_bytes = sum(row[1] for row in rows)
     elapsed = max(row[3] for row in rows) - min(row[2] for row in rows)
     mean_bytes = acked_bytes / len(rows)
-    mean_rtt = sum(rtts) / len(rtts)
     mean_e2e, p95_e2e, _ = describe(e2e)
     metrics = {
         "messages": len(rows), "clients": len({row[0] for row in rows}),
         "mean_packet_bytes": mean_bytes, "mean_rtt_ms": mean_rtt,
-        "p95_rtt_ms": percentile(rtts, P95_FRACTION), "max_rtt_ms": max(rtts),
+        "p95_rtt_ms": p95_rtt, "max_rtt_ms": max_rtt,
         "mean_e2e_ms": mean_e2e, "p95_e2e_ms": p95_e2e, "elapsed_sec": elapsed,
         "throughput_bps": acked_bytes * BITS_PER_BYTE / elapsed if elapsed > 0 else 0.0,
         "d_trans_ms": None, "u_sender": None,
     }
-    if link_bps and with_util:
+    if link_bps and with_util and mean_rtt is not None:
         metrics["d_trans_ms"], metrics["u_sender"] = rdt_metrics(mean_bytes, mean_rtt, link_bps)
     return metrics
 
@@ -158,12 +164,19 @@ def save_figure(fig, results_dir, name):
     log.info("wrote %s", out)
 
 
+def nan_if_none(value):
+    """Return value, or NaN if it is None, so matplotlib leaves a gap instead of failing."""
+    return math.nan if value is None else value
+
+
 def plot_latency(series, results_dir):
     """Plot Figure 1 (E1): RTT and end-to-end latency versus client count, 100 ms target line."""
     xs = [n for n, _ in series]
     fig, ax = plt.subplots(figsize=FIG_SIZE_WIDE)
-    ax.plot(xs, [m["mean_rtt_ms"] for _, m in series], marker="o", label="Mean RTT (send to ACK)")
-    ax.plot(xs, [m["p95_rtt_ms"] for _, m in series], marker="s", label="p95 RTT (send to ACK)")
+    ax.plot(xs, [nan_if_none(m["mean_rtt_ms"]) for _, m in series], marker="o",
+            label="Mean RTT (send to ACK)")
+    ax.plot(xs, [nan_if_none(m["p95_rtt_ms"]) for _, m in series], marker="s",
+            label="p95 RTT (send to ACK)")
     e2e = [(n, m["p95_e2e_ms"]) for n, m in series if m["p95_e2e_ms"] is not None]
     if e2e:
         ax.plot([n for n, _ in e2e], [v for _, v in e2e], marker="^",
@@ -191,7 +204,7 @@ def plot_throughput_util(series, results_dir, with_util):
     ax.grid(True, alpha=GRID_ALPHA)
     if with_util:
         ax2 = ax.twinx()
-        lines += ax2.plot(xs, [m["u_sender"] * PERCENT for _, m in series], marker="s",
+        lines += ax2.plot(xs, [nan_if_none(m["u_sender"]) * PERCENT for _, m in series], marker="s",
                           color="tab:orange", label="U_sender")
         ax2.set_ylabel("Sender utilization U_sender (%)", color="tab:orange")
         ax.set_title("E2: throughput and sender utilization vs message size (stop-and-wait)")

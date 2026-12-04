@@ -8,9 +8,12 @@ Usage:
         --size 200 --mode stopwait --out results/stopwait_10.csv [--db chat.db]
 
 RTT CSV (--out): client, msg_id, packet_bytes, t_send, t_ack, rtt_ms
-    t_send is seconds since all clients were released together; t_ack = t_send + rtt_ms / 1000.
+    One row per ACKed message; losses are reported in the summary. t_send is seconds since all
+    clients were released together; t_ack = t_send + rtt_ms / 1000.
     rtt_ms comes from ClientConnection.rtt_log (send to ACK, includes the server's SQLite write).
-    Only ACKed messages are written; losses are reported in the summary.
+    A retransmitted message (GOREVLER 3B) has an empty rtt_ms and t_ack is the time its "ack"
+    event was read: it counts in throughput but not in the RTT statistics.
+    Throughput = all ACKed bytes x 8 / (last t_ack - first t_send).
 End-to-end CSV (<out>_e2e.csv): sender, receiver, msg_id, t_send, t_recv, latency_ms
     One row per broadcast copy, from the send_chat call to the moment the receiving client reads
     the message from its event queue (Phase 1 section 3.1.4, without the GUI polling step).
@@ -81,11 +84,11 @@ class ClientRun:
         self.logged_in = False
         self.error = ""
         self.sent = {}  # msg_id -> perf_counter() just before send_chat
-        self.acked = set()  # msg_ids confirmed by an "ack" event
+        self.acked = {}  # msg_id -> perf_counter() when its "ack" event was read
         self.received = []  # (msg_id, perf_counter()) for chat messages from other clients
         self.rtt_log = []  # copy of ClientConnection.rtt_log after logout
         self.undelivered = 0  # "not_delivered" events (retries exhausted)
-        self.retransmitted = 0  # rtt_log entries flagged as retransmissions
+        self.retransmitted = 0  # ACKed messages without a first-send RTT (retransmitted)
         self.kicked = False
         self.disconnects = 0  # "disconnected" events after login
         self.status_counts = Counter()  # STATUS codes after login (RATE_LIMIT, KICKED ...)
@@ -213,7 +216,8 @@ def handle_event(run, event, pending):
     if kind == "message" and len(event) > 1 and isinstance(event[1], dict):
         run.received.append((event[1].get("msg_id", ""), time.perf_counter()))
     elif kind == "ack" and len(event) > 1:
-        run.acked.add(event[1])  # a late ACK after the wait still counts as delivered
+        # A late ACK after the wait still counts as delivered.
+        run.acked.setdefault(event[1], time.perf_counter())
     elif kind == "not_delivered" and len(event) > 1 and event[1] in pending:
         run.undelivered += 1
     elif kind == "status" and len(event) > 1:
@@ -352,31 +356,45 @@ def run_clients(cfg):
     return runs, start.get("t0", time.perf_counter())
 
 
+def valid_rtt(value):
+    """Return True if an rtt_log RTT value is a finite, non-negative number."""
+    return isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
+
 def build_rows(runs, t0):
-    """Turn each client's rtt_log into RTT CSV rows sorted by send time (first sends only)."""
+    """Return one RTT CSV row per ACKed message by send time; rtt_ms None if retransmitted."""
     rows = []
     for run in runs:
-        sent = dict(run.sent)
-        seen = set()
+        sent, acked = dict(run.sent), dict(run.acked)
+        first_rtt = {}  # msg_id -> (packet_bytes, rtt_ms) of the first send
+        sizes = {}  # msg_id -> packet_bytes from any rtt_log entry, retransmissions included
         repeated = 0
         for entry in list(run.rtt_log):
-            if len(entry) < 3:
+            if len(entry) < 3 or entry[0] not in sent:
                 continue
             msg_id, packet_bytes, rtt_ms = entry[0], entry[1], entry[2]
+            sizes.setdefault(msg_id, packet_bytes)
             # GOREVLER 3B: only the first send's RTT counts; retransmissions are flagged.
-            if len(entry) > 3 and entry[3]:
-                run.retransmitted += 1
+            if (len(entry) > 3 and entry[3]) or not valid_rtt(rtt_ms):
                 continue
-            if msg_id in seen:
+            if msg_id in first_rtt:
                 repeated += 1
                 continue
-            if (msg_id not in sent or not isinstance(rtt_ms, (int, float))
-                    or not math.isfinite(rtt_ms) or rtt_ms < 0):
+            first_rtt[msg_id] = (packet_bytes, rtt_ms)
+        for msg_id, t_ack_abs in acked.items():
+            if msg_id not in sent:
                 continue
-            seen.add(msg_id)
             t_send = sent[msg_id] - t0
-            rows.append((run.username, msg_id, packet_bytes, t_send,
-                         t_send + rtt_ms / MS_PER_SEC, rtt_ms))
+            if msg_id in first_rtt:
+                packet_bytes, rtt_ms = first_rtt[msg_id]
+                rows.append((run.username, msg_id, packet_bytes, t_send,
+                             t_send + rtt_ms / MS_PER_SEC, rtt_ms))
+            elif msg_id in sizes:
+                run.retransmitted += 1
+                rows.append((run.username, msg_id, sizes[msg_id], t_send, t_ack_abs - t0, None))
+            else:
+                log.warning("client %s: ACKed %s has no rtt_log entry; size unknown",
+                            run.username, msg_id)
         if repeated:
             log.warning("client %s: %d repeated rtt_log entries ignored", run.username, repeated)
     rows.sort(key=lambda row: row[3])
@@ -403,29 +421,32 @@ def build_e2e_rows(runs, t0):
 
 
 def write_csv(path, header, rows, float_digits):
-    """Write a CSV file (folder created if needed); float columns use the given precisions."""
+    """Write a CSV file (folder created if needed); floats use given precisions, None is empty."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(header)
         for row in rows:
-            writer.writerow([f"{value:.{float_digits[i]}f}" if i in float_digits else value
+            writer.writerow(["" if value is None
+                             else f"{value:.{float_digits[i]}f}" if i in float_digits else value
                              for i, value in enumerate(row)])
 
 
 def summarize(runs, rows, e2e_rows, wall_sec):
-    """Return summary statistics; ACKs come from "ack" events, RTTs from the RTT rows."""
+    """Return summary statistics; ACKs come from "ack" events, bytes and RTTs from the rows."""
     sent = sum(len(r.sent) for r in runs)
-    acked = sum(len(r.acked & set(r.sent)) for r in runs)
-    rtt = describe([row[5] for row in rows])
+    acked = sum(len(set(r.acked) & set(r.sent)) for r in runs)
+    rtts = [row[5] for row in rows if row[5] is not None]
+    rtt = describe(rtts)
     e2e = describe([row[5] for row in e2e_rows])
-    summary = {"sent": sent, "acked": acked, "lost": sent - acked, "rtt_samples": len(rows),
+    summary = {"sent": sent, "acked": acked, "lost": sent - acked, "rtt_samples": len(rtts),
                "wall_sec": wall_sec,
                "mean_rtt": rtt[0], "p95_rtt": rtt[1], "max_rtt": rtt[2],
                "mean_e2e": e2e[0], "p95_e2e": e2e[1], "max_e2e": e2e[2],
                "deliveries": len(e2e_rows), "elapsed_sec": 0.0, "throughput_bps": 0.0,
                "acked_bytes": 0, "mean_packet_bytes": 0.0}
     if rows:
+        # GOREVLER 1D: every ACKed message counts, retransmitted ones included.
         acked_bytes = sum(row[2] for row in rows)
         elapsed = max(row[4] for row in rows) - min(row[3] for row in rows)
         summary.update(
@@ -467,7 +488,7 @@ def log_summary(cfg, runs, summary, link_bps):
                  summary["p95_rtt"], summary["max_rtt"], summary["rtt_samples"])
     retransmitted = sum(r.retransmitted for r in runs)
     if retransmitted:
-        log.warning("retransmissions   : %d (excluded from RTT)", retransmitted)
+        log.warning("retransmitted     : %d ACKed (in throughput, not in RTT)", retransmitted)
     disconnects = sum(r.disconnects for r in runs)
     if disconnects:
         log.warning("disconnects       : %d (client_net reconnected and resent)", disconnects)
