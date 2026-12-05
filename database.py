@@ -131,7 +131,8 @@ class Database:
 
     def count_messages(self):
         """Return the number of stored messages (used by the stress test)."""
-        raise NotImplementedError("Group 1")
+        with self._lock:
+            return self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
 
     def close(self):
         """Close the connection."""
