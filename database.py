@@ -96,7 +96,22 @@ class Database:
 
     def save_message(self, msg_id, sender, receiver, timestamp, payload, created_at):
         """Store a message. Return False if msg_id was already stored (duplicate)."""
-        raise NotImplementedError("Group 1")
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT INTO messages (msg_id, sender, receiver, timestamp, payload, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (msg_id, sender, receiver, timestamp, payload, created_at),
+                )
+                self._conn.commit()
+                return True
+            except sqlite3.IntegrityError as exc:
+                # msg_id is UNIQUE: the same message was sent again after a lost ACK.
+                # The server then sends the ACK again but does not broadcast the message.
+                if "messages.msg_id" in str(exc):
+                    return False
+                # Any other error (for example a missing value) is a real bug: do not hide it.
+                raise
 
     def get_recent_history(self, username, limit=50):
         """Return the last `limit` messages visible to username, oldest first."""
