@@ -34,11 +34,22 @@ class Database:
     """Thread-safe wrapper around one SQLite connection."""
 
     def __init__(self, path="chat.db"):
-        raise NotImplementedError("Group 1")
+        """Open one SQLite connection that all server threads share."""
+        # check_same_thread=False: worker threads and the dispatcher use the same connection.
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        # Rows can be read by column name, for example row["salt"].
+        self._conn.row_factory = sqlite3.Row
+        # Only one thread may use the connection at a time.
+        self._lock = threading.Lock()
 
     def init_db(self):
         """Enable WAL mode and create tables if they do not exist."""
-        raise NotImplementedError("Group 1")
+        with self._lock:
+            # WAL mode: reading does not block writing, and the reverse.
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            # IF NOT EXISTS in SCHEMA makes a second call harmless.
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
 
     def register_user(self, username, salt, password_hash):
         """Insert a new user. Return False if the username already exists."""
@@ -70,4 +81,5 @@ class Database:
 
     def close(self):
         """Close the connection."""
-        raise NotImplementedError("Group 1")
+        with self._lock:
+            self._conn.close()
