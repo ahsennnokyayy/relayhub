@@ -76,11 +76,23 @@ class Database:
 
     def get_user(self, username):
         """Return the user row as a dict, or None."""
-        raise NotImplementedError("Group 1")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT username, salt, password_hash, failed_attempts, lockout_until "
+                "FROM users WHERE username = ?",
+                (username,),
+            ).fetchone()
+            # dict(row) turns the sqlite3.Row into a normal dictionary.
+            return dict(row) if row is not None else None
 
     def update_login_status(self, username, failed_attempts, lockout_until):
         """Store the failed-login counter and lockout time."""
-        raise NotImplementedError("Group 1")
+        with self._lock:
+            self._conn.execute(
+                "UPDATE users SET failed_attempts = ?, lockout_until = ? WHERE username = ?",
+                (failed_attempts, lockout_until, username),
+            )
+            self._conn.commit()
 
     def save_message(self, msg_id, sender, receiver, timestamp, payload, created_at):
         """Store a message. Return False if msg_id was already stored (duplicate)."""
