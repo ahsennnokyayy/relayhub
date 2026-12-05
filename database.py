@@ -8,6 +8,8 @@ Rule: every query uses ? parameters. Every method runs inside `with self._lock:`
 import sqlite3
 import threading
 
+from protocol import HISTORY_LIMIT
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     username        TEXT PRIMARY KEY,
@@ -113,9 +115,19 @@ class Database:
                 # Any other error (for example a missing value) is a real bug: do not hide it.
                 raise
 
-    def get_recent_history(self, username, limit=50):
+    def get_recent_history(self, username, limit=HISTORY_LIMIT):
         """Return the last `limit` messages visible to username, oldest first."""
-        raise NotImplementedError("Group 1")
+        with self._lock:
+            # Visible = group messages (receiver '') + private messages the user sent or received.
+            # Newest first, so LIMIT keeps the most recent ones. id breaks ties in created_at.
+            rows = self._conn.execute(
+                "SELECT msg_id, sender, receiver, timestamp, payload FROM messages "
+                "WHERE receiver = '' OR sender = ? OR receiver = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (username, username, limit),
+            ).fetchall()
+        # Reverse to oldest first, the order the chat window shows them.
+        return [dict(row) for row in reversed(rows)]
 
     def count_messages(self):
         """Return the number of stored messages (used by the stress test)."""
