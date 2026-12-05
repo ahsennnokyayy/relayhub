@@ -53,11 +53,26 @@ class Database:
 
     def register_user(self, username, salt, password_hash):
         """Insert a new user. Return False if the username already exists."""
-        raise NotImplementedError("Group 1")
+        with self._lock:
+            try:
+                # failed_attempts and lockout_until start at their default value 0.
+                self._conn.execute(
+                    "INSERT INTO users (username, salt, password_hash) VALUES (?, ?, ?)",
+                    (username, salt, password_hash),
+                )
+                self._conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                # username is the PRIMARY KEY, so a second insert with the same name fails.
+                return False
 
     def user_exists(self, username):
         """Return True if the username is registered."""
-        raise NotImplementedError("Group 1")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM users WHERE username = ?", (username,)
+            ).fetchone()
+            return row is not None
 
     def get_user(self, username):
         """Return the user row as a dict, or None."""
