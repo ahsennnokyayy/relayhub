@@ -5,10 +5,11 @@ Planned tests (GOREVLER.md section 3 and 5): Register, get_user, duplicate msg_i
 Run all tests from the repository root:  python -m unittest discover tests -v
 """
 
+import sqlite3
 import unittest
 
 from database import Database
-from protocol import SALT_BYTES
+from protocol import SALT_BYTES, new_msg_id
 
 # Fixed bytes instead of a real PBKDF2 hash: these tests check storage, not hashing,
 # and a real hash would make every test about 0.1 s slower.
@@ -51,6 +52,20 @@ class TestDatabase(unittest.TestCase):
         user = self.db.get_user("ali")
         self.assertEqual(user["failed_attempts"], 3)
         self.assertEqual(user["lockout_until"], 1060.0)
+
+    def test_duplicate_msg_id(self):
+        """Test 3: the same msg_id saved twice returns False and is stored only once (R1)."""
+        msg_id = new_msg_id()
+        self.assertTrue(self.db.save_message(msg_id, "ali", "", "14:32:05", "Merhaba", 1000.0))
+        # The client resends the same message because the ACK was lost.
+        self.assertFalse(self.db.save_message(msg_id, "ali", "", "14:32:10", "Merhaba", 1005.0))
+        self.assertEqual(self.db.count_messages(), 1)
+
+    def test_other_integrity_error_is_raised(self):
+        """A missing value is a bug, not a duplicate: save_message must not hide it."""
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.save_message(new_msg_id(), None, "", "14:32:05", "Merhaba", 1000.0)
+        self.assertEqual(self.db.count_messages(), 0)
 
 
 if __name__ == "__main__":
