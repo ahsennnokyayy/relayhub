@@ -67,6 +67,30 @@ class TestDatabase(unittest.TestCase):
             self.db.save_message(new_msg_id(), None, "", "14:32:05", "Merhaba", 1000.0)
         self.assertEqual(self.db.count_messages(), 0)
 
+    def test_history_visibility_and_order(self):
+        """Test 4: history has group + own private messages, oldest first; others' private ones are hidden."""
+        messages = [
+            # (sender, receiver, payload, created_at)   receiver "" = group chat
+            ("ali", "", "group 1", 1.0),
+            ("ayse", "ali", "ayse to ali", 2.0),
+            ("ali", "mehmet", "ali to mehmet", 3.0),
+            ("ayse", "mehmet", "ayse to mehmet", 4.0),  # ali must not see this one
+            ("mehmet", "", "group 2", 5.0),
+        ]
+        # Saved in a mixed order on purpose: the result must be sorted by created_at.
+        for sender, receiver, payload, created_at in reversed(messages):
+            self.db.save_message(new_msg_id(), sender, receiver, "12:00:00", payload, created_at)
+
+        history = self.db.get_recent_history("ali")
+        self.assertEqual([m["payload"] for m in history],
+                         ["group 1", "ayse to ali", "ali to mehmet", "group 2"])
+        # Only the five fields of the HISTORY packet (PROTOKOL.md 3.2).
+        self.assertEqual(set(history[0]), {"msg_id", "sender", "receiver", "timestamp", "payload"})
+
+        # limit keeps the newest messages, still oldest first.
+        recent = self.db.get_recent_history("ali", limit=2)
+        self.assertEqual([m["payload"] for m in recent], ["ali to mehmet", "group 2"])
+
 
 if __name__ == "__main__":
     unittest.main()
