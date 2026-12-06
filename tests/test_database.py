@@ -91,6 +91,20 @@ class TestDatabase(unittest.TestCase):
         recent = self.db.get_recent_history("ali", limit=2)
         self.assertEqual([m["payload"] for m in recent], ["ali to mehmet", "group 2"])
 
+    def test_sql_injection_text_is_stored_as_text(self):
+        """Test 5: SQL inside a message is saved as plain text and the tables survive (S4)."""
+        self.db.register_user("ali", SALT, PASSWORD_HASH)
+        attack = "x'); DROP TABLE users;--"
+
+        self.assertTrue(self.db.save_message(new_msg_id(), "ali", "", "14:32:05", attack, 1000.0))
+
+        # The text comes back exactly as it was sent.
+        self.assertEqual(self.db.get_recent_history("ali")[0]["payload"], attack)
+        # The users table still exists and still has ali.
+        self.assertTrue(self.db.user_exists("ali"))
+        # The same trick in a username field only finds nothing.
+        self.assertIsNone(self.db.get_user("x' OR '1'='1"))
+
 
 if __name__ == "__main__":
     unittest.main()
