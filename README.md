@@ -44,4 +44,4 @@ The client checks the certificate but not the host name, because LAN users conne
 | database.py, tools/stress_test.py, tools/plot_results.py | Group 1 |
 | reliability.py, client_net.py | Group 3 |
 | server.py | Group 4 |
-| client.py, README.md | Group 5 |
+| client.py, README.md | Group 5 |
