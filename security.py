@@ -48,6 +48,8 @@ def validate_password(pw):
 
 def check_login(db, username, password, now=None):
     """Check credentials and apply the lockout rule. Return "OK", "LOGIN_FAIL" or "LOCKED"."""
+    if not isinstance(username, str) or not isinstance(password, str):
+        return "LOGIN_FAIL"
     now = time.time() if now is None else now
     user = db.get_user(username)
     if user is None:
@@ -89,9 +91,16 @@ class RateLimiter:
 
 def create_server_ssl_context(certfile, keyfile):
     """Return a server SSLContext that requires TLS 1.3."""
-    raise NotImplementedError("Group 2")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(certfile, keyfile)
+    return ctx
 
 
 def create_client_ssl_context(cafile):
     """Return a client SSLContext that requires TLS 1.3 and trusts cafile."""
-    raise NotImplementedError("Group 2")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname = False  # LAN clients connect by IP address
+    ctx.load_verify_locations(cafile)
+    return ctx

@@ -5,11 +5,18 @@ Planned tests (GOREVLER.md section 3 and 5): Hash/verify, lockout, sanitize, val
 Run all tests from the repository root:  python -m unittest discover tests -v
 """
 
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
 import unittest
 
 from protocol import LOCKOUT_SEC, MAX_FAILED_LOGINS, PASSWORD_MAX, PASSWORD_MIN, SALT_BYTES
 from security import (
-    check_login, hash_password, validate_password, validate_username, verify_password,
+    check_login, create_client_ssl_context, create_server_ssl_context, hash_password,
+    validate_password, validate_username, verify_password,
 )
 
 
@@ -95,6 +102,46 @@ class TestCheckLogin(unittest.TestCase):
     def test_unknown_user(self):
         """Unknown user gets the same answer as a wrong password."""
         self.assertEqual(check_login(self.db, "veli", "gizli123", self.now), "LOGIN_FAIL")
+
+    def test_non_string_input(self):
+        """Non-string username or password is rejected without crashing."""
+        self.assertEqual(check_login(self.db, 123, "gizli123", self.now), "LOGIN_FAIL")
+        self.assertEqual(check_login(self.db, "ali", None, self.now), "LOGIN_FAIL")
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl not found")
+class TestTLS(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.cert = os.path.join(cls.tmp.name, "cert.pem")
+        cls.key = os.path.join(cls.tmp.name, "key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", cls.key, "-out", cls.cert, "-days", "1",
+                        "-subj", "/CN=RelayHub"], check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_handshake(self):
+        """Client and server agree on TLS 1.3 and exchange data."""
+        server_ctx = create_server_ssl_context(self.cert, self.key)
+        client_ctx = create_client_ssl_context(self.cert)
+        server_sock, client_sock = socket.socketpair()
+
+        def echo():
+            with server_ctx.wrap_socket(server_sock, server_side=True) as conn:
+                conn.sendall(conn.recv(64))
+
+        thread = threading.Thread(target=echo)
+        thread.start()
+        with client_ctx.wrap_socket(client_sock) as conn:
+            self.assertEqual(conn.version(), "TLSv1.3")
+            conn.sendall(b"merhaba")
+            self.assertEqual(conn.recv(64), b"merhaba")
+        thread.join()
 
 
 if __name__ == "__main__":
