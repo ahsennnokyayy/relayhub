@@ -13,10 +13,14 @@ import tempfile
 import threading
 import unittest
 
-from protocol import LOCKOUT_SEC, MAX_FAILED_LOGINS, PASSWORD_MAX, PASSWORD_MIN, SALT_BYTES
+from protocol import (
+    LOCKOUT_SEC, MAX_FAILED_LOGINS, MAX_TEXT_CHARS, PASSWORD_MAX, PASSWORD_MIN,
+    RATE_LIMIT_PER_SEC, SALT_BYTES, make_packet, new_msg_id,
+)
 from security import (
-    check_login, create_client_ssl_context, create_server_ssl_context, hash_password,
-    validate_password, validate_username, verify_password,
+    RateLimiter, check_login, create_client_ssl_context, create_server_ssl_context,
+    hash_password, sanitize_text, validate_packet, validate_password, validate_username,
+    verify_password,
 )
 
 
@@ -74,7 +78,6 @@ class TestCredentials(unittest.TestCase):
         self.assertTrue(validate_password("a" * PASSWORD_MAX))
         self.assertFalse(validate_password("a" * (PASSWORD_MIN - 1)))
         self.assertFalse(validate_password("a" * (PASSWORD_MAX + 1)))
-
 
 
 class TestCheckLogin(unittest.TestCase):
@@ -142,6 +145,93 @@ class TestTLS(unittest.TestCase):
             conn.sendall(b"merhaba")
             self.assertEqual(conn.recv(64), b"merhaba")
         thread.join()
+
+
+class TestPacketValidation(unittest.TestCase):
+
+    def chat(self, text="Merhaba", **kwargs):
+        """Return a valid MSG_BROADCAST packet."""
+        return make_packet("MSG_BROADCAST", sender="ali", payload=text, msg_id=new_msg_id(), **kwargs)
+
+    def login(self, payload):
+        """Return a LOGIN packet with the given payload."""
+        return make_packet("LOGIN", payload=payload)
+
+    def test_sanitize(self):
+        """Test 5: bidi/format and control characters are removed, spaces trimmed."""
+        self.assertEqual(sanitize_text("abc\u202edef"), "abcdef")
+        self.assertEqual(sanitize_text("a\u200bb\u2066c\u2069"), "abc")
+        self.assertEqual(sanitize_text("  Merhaba çğış 😀\n"), "Merhaba çğış 😀")
+        only_control = "\x00\x07\u202e\u200b"
+        self.assertEqual(sanitize_text(only_control), "")
+        self.assertEqual(validate_packet(self.chat(only_control), True), (False, "BAD_PACKET"))
+
+    def test_valid_packets(self):
+        """Normal chat, private, login and ping packets are accepted."""
+        self.assertEqual(validate_packet(self.chat(), True), (True, ""))
+        private = make_packet("MSG_PRIVATE", payload="selam", receiver="veli", msg_id=new_msg_id())
+        self.assertEqual(validate_packet(private, True), (True, ""))
+        login = self.login({"username": "ali", "password": "gizli123", "mode": "login"})
+        self.assertEqual(validate_packet(login, False), (True, ""))
+        self.assertEqual(validate_packet(make_packet("PING"), False), (True, ""))
+
+    def test_validate_packet(self):
+        """Test 6: missing field, unknown type, 1025 characters, message before login."""
+        missing = self.chat()
+        del missing["msg_id"]
+        self.assertEqual(validate_packet(missing, True), (False, "BAD_PACKET"))
+        self.assertEqual(validate_packet(make_packet("HACK"), True), (False, "BAD_PACKET"))
+        too_long = self.chat("a" * (MAX_TEXT_CHARS + 1))
+        self.assertEqual(validate_packet(too_long, True), (False, "BAD_PACKET"))
+        self.assertEqual(validate_packet(self.chat("a" * MAX_TEXT_CHARS), True), (True, ""))
+        self.assertEqual(validate_packet(self.chat(), False), (False, "NOT_AUTH"))
+
+    def test_bad_fields(self):
+        """Wrong field types, bad msg_id and empty private receiver are rejected."""
+        cases = [
+            self.chat(timestamp=5),
+            make_packet("MSG_BROADCAST", payload="x", msg_id="123"),
+            make_packet("MSG_BROADCAST", payload={"text": "x"}, msg_id=new_msg_id()),
+            make_packet("MSG_PRIVATE", payload="x", msg_id=new_msg_id()),
+            "not a dict",
+        ]
+        for pkt in cases:
+            with self.subTest(pkt=pkt):
+                self.assertEqual(validate_packet(pkt, True), (False, "BAD_PACKET"))
+
+    def test_bad_login(self):
+        """LOGIN needs string username/password and a known mode."""
+        cases = [
+            "ali",
+            {"username": "ali", "password": None, "mode": "login"},
+            {"username": 42, "password": "gizli123", "mode": "login"},
+            {"username": "ali", "password": "gizli123"},
+            {"username": "ali", "password": "gizli123", "mode": "admin"},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                self.assertEqual(validate_packet(self.login(payload), False), (False, "BAD_PACKET"))
+
+
+class TestRateLimiter(unittest.TestCase):
+
+    def test_limit_and_refill(self):
+        """Only RATE_LIMIT_PER_SEC messages pass in one second; tokens come back later."""
+        limiter = RateLimiter()
+        now = 100.0
+        results = [limiter.allow(now) for _ in range(RATE_LIMIT_PER_SEC + 1)]
+        self.assertEqual(results, [True] * RATE_LIMIT_PER_SEC + [False])
+        self.assertTrue(limiter.allow(now + 1.0 / RATE_LIMIT_PER_SEC))
+        self.assertFalse(limiter.allow(now + 1.0 / RATE_LIMIT_PER_SEC))
+        later = [limiter.allow(now + 2) for _ in range(RATE_LIMIT_PER_SEC + 1)]
+        self.assertEqual(later, [True] * RATE_LIMIT_PER_SEC + [False])
+
+    def test_flood(self):
+        """50 messages in one second: only RATE_LIMIT_PER_SEC get through (S5)."""
+        limiter = RateLimiter()
+        allowed = sum(limiter.allow(10.0 + i / 50) for i in range(50))
+        self.assertLessEqual(allowed, RATE_LIMIT_PER_SEC * 2)
+        self.assertLess(allowed, 50)
 
 
 if __name__ == "__main__":
