@@ -15,6 +15,7 @@ MAX_LINE_BYTES = 8192
 MAX_TEXT_CHARS = 1024
 RECV_BUFSIZE = 4096
 HISTORY_LIMIT = 50
+MSG_ID_LEN = 32          # length of uuid4().hex
 
 # --- Server limits --------------------------------------------------------
 MAX_CLIENTS = 50
@@ -116,3 +117,30 @@ def decode_line(line):
     if not isinstance(pkt, dict):
         raise ProtocolError("BAD_JSON", "packet must be a JSON object")
     return pkt
+
+
+def history_packets(messages):
+    """Split a HISTORY message list into as few HISTORY packets as fit in MAX_LINE_BYTES.
+
+    Order is kept (oldest first). An empty list gives one packet with an empty list,
+    so the client always receives at least one HISTORY packet.
+    """
+    packets = []
+    current = []
+    for msg in messages:
+        candidate = current + [msg]
+        pkt = make_packet("HISTORY", sender=SERVER_NAME, payload=candidate)
+        if current and _encoded_size(pkt) > MAX_LINE_BYTES:
+            packets.append(make_packet("HISTORY", sender=SERVER_NAME, payload=current))
+            current = [msg]
+        else:
+            current = candidate
+    packets.append(make_packet("HISTORY", sender=SERVER_NAME, payload=current))
+    for pkt in packets:
+        encode_packet(pkt)  # raises LINE_TOO_LONG if a single message cannot fit
+    return packets
+
+
+def _encoded_size(pkt):
+    """Return the size in bytes of the encoded line without the newline."""
+    return len(json.dumps(pkt, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
