@@ -87,6 +87,17 @@ def _is_msg_id(value):
     return len(value) == _MSG_ID_LEN and set(value) <= _HEX_DIGITS
 
 
+def _is_utf8_str(value):
+    """Return True if value is a str that can be encoded as UTF-8 (no lone surrogates)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def validate_packet(pkt, authenticated):
     """Return (ok, status_code) for a packet received by the server.
 
@@ -95,10 +106,8 @@ def validate_packet(pkt, authenticated):
     if not isinstance(pkt, dict) or any(field not in pkt for field in PACKET_FIELDS):
         return False, "BAD_PACKET"
     for field in PACKET_FIELDS:
-        if field != "payload" and not isinstance(pkt[field], str):
+        if field != "payload" and not _is_utf8_str(pkt[field]):
             return False, "BAD_PACKET"
-    if not isinstance(pkt["payload"], (str, dict)):
-        return False, "BAD_PACKET"
 
     ptype = pkt["type"]
     if ptype not in CLIENT_TYPES:
@@ -106,21 +115,26 @@ def validate_packet(pkt, authenticated):
     if not authenticated and ptype not in _PRE_LOGIN_TYPES:
         return False, "NOT_AUTH"
 
-    if ptype in _CHAT_TYPES:
-        if not isinstance(pkt["payload"], str) or not _is_msg_id(pkt["msg_id"]):
-            return False, "BAD_PACKET"
-        if not 1 <= len(sanitize_text(pkt["payload"])) <= MAX_TEXT_CHARS:
-            return False, "BAD_PACKET"
-        if ptype == "MSG_PRIVATE" and not pkt["receiver"]:
-            return False, "BAD_PACKET"
-
+    payload = pkt["payload"]
     if ptype == "LOGIN":
-        payload = pkt["payload"]
         if not isinstance(payload, dict):
             return False, "BAD_PACKET"
-        if not isinstance(payload.get("username"), str) or not isinstance(payload.get("password"), str):
+        if not all(_is_utf8_str(payload.get(key)) for key in ("username", "password", "mode")):
             return False, "BAD_PACKET"
-        if payload.get("mode") not in _LOGIN_MODES:
+        if payload["mode"] not in _LOGIN_MODES:
+            return False, "BAD_PACKET"
+        return True, ""
+
+    # Every other client packet carries a string payload ("" or text).
+    if not _is_utf8_str(payload):
+        return False, "BAD_PACKET"
+
+    if ptype in _CHAT_TYPES:
+        if not _is_msg_id(pkt["msg_id"]):
+            return False, "BAD_PACKET"
+        if not 1 <= len(sanitize_text(payload)) <= MAX_TEXT_CHARS:
+            return False, "BAD_PACKET"
+        if ptype == "MSG_PRIVATE" and not pkt["receiver"]:
             return False, "BAD_PACKET"
 
     return True, ""
