@@ -207,10 +207,34 @@ class TestPacketValidation(unittest.TestCase):
             {"username": 42, "password": "gizli123", "mode": "login"},
             {"username": "ali", "password": "gizli123"},
             {"username": "ali", "password": "gizli123", "mode": "admin"},
+            {"username": "ali", "password": "gizli123", "mode": []},
+            {"username": "ali", "password": "gizli123", "mode": {"x": 1}},
         ]
         for payload in cases:
             with self.subTest(payload=payload):
                 self.assertEqual(validate_packet(self.login(payload), False), (False, "BAD_PACKET"))
+
+    def test_lone_surrogate(self):
+        """Strings that cannot be encoded as UTF-8 are rejected everywhere."""
+        bad = "\ud800"
+        private = make_packet("MSG_PRIVATE", payload="selam", receiver=bad, msg_id=new_msg_id())
+        cases = [
+            (self.chat("merhaba" + bad), True),
+            (private, True),
+            (self.login({"username": bad, "password": "gizli123", "mode": "login"}), False),
+            (self.login({"username": "ali", "password": bad, "mode": "login"}), False),
+        ]
+        for pkt, auth in cases:
+            with self.subTest(pkt=pkt):
+                self.assertEqual(validate_packet(pkt, auth), (False, "BAD_PACKET"))
+
+    def test_string_payload_types(self):
+        """PING, HISTORY and LOGOUT need a string payload; LOGOUT may carry a reason."""
+        for ptype in ("PING", "HISTORY", "LOGOUT"):
+            with self.subTest(ptype=ptype):
+                self.assertEqual(validate_packet(make_packet(ptype, payload={}), True),
+                                 (False, "BAD_PACKET"))
+        self.assertEqual(validate_packet(make_packet("LOGOUT", payload="bye"), True), (True, ""))
 
 
 class TestRateLimiter(unittest.TestCase):
