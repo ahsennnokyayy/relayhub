@@ -9,8 +9,9 @@ import re
 import unittest
 
 from protocol import (
-    MAX_LINE_BYTES, PACKET_FIELDS, SERVER_NAME, ProtocolError,
-    decode_line, encode_packet, make_packet, new_msg_id, now_hhmmss, status_packet,
+    HISTORY_LIMIT, MAX_LINE_BYTES, MAX_TEXT_CHARS, MSG_ID_LEN, PACKET_FIELDS, SERVER_NAME,
+    ProtocolError, decode_line, encode_packet, history_packets, make_packet, new_msg_id,
+    now_hhmmss, status_packet,
 )
 
 
@@ -95,6 +96,50 @@ class TestProtocol(unittest.TestCase):
         self.assertTrue(re.fullmatch(r"[0-9a-f]{32}", a))
         self.assertNotEqual(a, b)
         self.assertRegex(now_hhmmss(), r"^\d{2}:\d{2}:\d{2}$")
+
+
+def _history_item(text, sender="kullanici_adi_20ch"):
+    """Return one HISTORY entry in the format of PROTOKOL.md 3.2."""
+    return {"msg_id": new_msg_id(), "sender": sender, "receiver": "",
+            "timestamp": "14:32:05", "payload": text}
+
+
+class TestHistoryPackets(unittest.TestCase):
+
+    def check(self, messages):
+        """Every packet fits the limit and the messages come back in the same order."""
+        packets = history_packets(messages)
+        for pkt in packets:
+            self.assertEqual(pkt["type"], "HISTORY")
+            self.assertEqual(pkt["sender"], SERVER_NAME)
+            self.assertLessEqual(len(encode_packet(pkt)) - 1, MAX_LINE_BYTES)
+        joined = [m for pkt in packets for m in decode_line(encode_packet(pkt)[:-1])["payload"]]
+        self.assertEqual(joined, messages)
+        return packets
+
+    def test_small_history_is_one_packet(self):
+        """A short history still goes in a single packet."""
+        self.assertEqual(len(self.check([_history_item("selam")] * 3)), 1)
+
+    def test_empty_history(self):
+        """No messages gives one HISTORY packet with an empty list."""
+        packets = self.check([])
+        self.assertEqual(len(packets), 1)
+        self.assertEqual(packets[0]["payload"], [])
+
+    def test_large_history_is_split(self):
+        """50 Turkish messages of 200 characters are split and nothing is lost."""
+        messages = [_history_item("ş" * 200) for _ in range(HISTORY_LIMIT)]
+        self.assertGreater(len(self.check(messages)), 1)
+
+    def test_longest_message_fits(self):
+        """Even 50 maximum-length emoji messages fit one per packet."""
+        messages = [_history_item("😀" * MAX_TEXT_CHARS) for _ in range(HISTORY_LIMIT)]
+        self.assertEqual(len(self.check(messages)), HISTORY_LIMIT)
+
+    def test_msg_id_len(self):
+        """MSG_ID_LEN matches new_msg_id()."""
+        self.assertEqual(len(new_msg_id()), MSG_ID_LEN)
 
 
 if __name__ == "__main__":
