@@ -98,7 +98,7 @@ class ClientSession:
         self.heartbeat = Heartbeat(PING_INTERVAL_SEC, IDLE_TIMEOUT_SEC)
         self.rate_limiter = RateLimiter()
         self.alive = True
-        self.connected_at = time.time()
+        self.connected_at = time.monotonic()
 
 
 class ChatServer:
@@ -132,6 +132,7 @@ class ChatServer:
         self.ssl_context = self.ssl_ctx
 
         self.clients_lock = threading.Lock()
+        self._auth_lock = threading.Lock()
         self.sessions = {}       # dict[str, ClientSession]: authenticated online users
         self.all_sessions = set()  # set[ClientSession]: all connected sockets
         self.ip_counts = {}      # dict[str, int]: active connections per client IP
@@ -315,29 +316,43 @@ class ChatServer:
             self.safe_send(session, pkt)
 
     def authenticate_session(self, session, username):
-        """Register an authenticated session and kick any existing session for `username`.
+        """Kick any duplicate session, send LOGIN_OK, then register in self.sessions.
 
-        Returns the current list of online usernames after registration.
+        LOGIN_OK is sent before adding the session to self.sessions so concurrent
+        broadcasts cannot arrive before LOGIN_OK. Returns the list of online
+        usernames, or None if sending LOGIN_OK failed.
         """
-        with self.clients_lock:
-            old_session = self.sessions.get(username)
-            session.username = username
-            self.sessions[username] = session
-            online_users = list(self.sessions.keys())
+        with self._auth_lock:
+            with self.clients_lock:
+                old_session = self.sessions.pop(username, None)
+                online_users = list(self.sessions.keys())
+                if username not in online_users:
+                    online_users.append(username)
 
-        if old_session is not None and old_session is not session:
-            log.info(
-                "Kicking previous session for user=%s old_addr=%s new_addr=%s",
-                username,
-                old_session.addr,
-                session.addr,
-            )
-            self.safe_send(
-                old_session,
-                status_packet("KICKED", "Logged in from another location"),
-            )
-            old_session.alive = False
-            self._close_socket(old_session.sock)
+            if old_session is not None and old_session is not session:
+                log.info(
+                    "Kicking previous session for user=%s old_addr=%s new_addr=%s",
+                    username,
+                    old_session.addr,
+                    session.addr,
+                )
+                self.safe_send(
+                    old_session,
+                    status_packet("KICKED", "Logged in from another location"),
+                )
+                old_session.alive = False
+                self._close_socket(old_session.sock)
+
+            if not self.safe_send(
+                session,
+                status_packet("LOGIN_OK", "Login successful", users=online_users),
+            ):
+                return None
+
+            with self.clients_lock:
+                session.username = username
+                self.sessions[username] = session
+                online_users = list(self.sessions.keys())
 
         return online_users
 
@@ -363,7 +378,7 @@ class ChatServer:
         session.alive = False
         self._close_socket(session.sock)
 
-        duration = time.time() - session.connected_at
+        duration = time.monotonic() - session.connected_at
         log.info(
             "Disconnected user=%s addr=%s duration=%.2fs",
             session.username,
@@ -383,17 +398,19 @@ class ChatServer:
         if self.ssl_ctx is None:
             return True
         try:
+            session.sock.settimeout(LOGIN_TIMEOUT_SEC)
             session.sock = self.ssl_ctx.wrap_socket(session.sock, server_side=True)
             return True
-        except (ssl.SSLError, OSError) as exc:
+        except (socket.timeout, ssl.SSLError, OSError) as exc:
             log.warning("TLS handshake failed for addr=%s: %s", session.addr, exc)
             session.alive = False
+            self._close_socket(session.sock)
             return False
 
     def _send_login_history(self, session):
-        """Integration hook (G4-B): send chunked HISTORY packets right after LOGIN_OK."""
+        """Integration hook (G4-B): send recent HISTORY packet right after LOGIN_OK."""
         # TODO(G4-B): query self.db.get_recent_history(session.username) and send
-        # chunked HISTORY packets safely within MAX_LINE_BYTES.
+        # the HISTORY packet safely within MAX_LINE_BYTES.
         return
 
     def _handle_login(self, session, pkt):
@@ -440,12 +457,10 @@ class ChatServer:
             return True
 
         online_users = self.authenticate_session(session, username)
+        if online_users is None:
+            return False
         log.info("User logged in: user=%s addr=%s mode=%s", username, session.addr, mode)
 
-        self.safe_send(
-            session,
-            status_packet("LOGIN_OK", "Login successful", users=online_users),
-        )
         self._send_login_history(session)
         self.broadcast(status_packet("JOIN", username), exclude=username)
         self.broadcast(status_packet("USER_LIST", users=online_users), exclude=username)
@@ -462,7 +477,7 @@ class ChatServer:
 
     def handle_history_request(self, session):
         """Integration hook (G4-B): respond to an explicit HISTORY packet."""
-        # TODO(G4-B): fetch recent history and send chunked HISTORY response.
+        # TODO(G4-B): fetch recent history and send HISTORY response.
         log.debug("Received HISTORY request hook for user=%s", session.username)
         return True
 
@@ -493,10 +508,23 @@ class ChatServer:
         self.safe_send(session, status_packet("BAD_PACKET", "Unsupported packet type"))
         return True
 
+    def _check_login_timeout(self, session):
+        """Send LOGIN_TIMEOUT and close the session if unauthenticated time exceeded."""
+        if session.username is not None:
+            return False
+        elapsed = time.monotonic() - session.connected_at
+        if elapsed > LOGIN_TIMEOUT_SEC:
+            log.info("Login timeout for addr=%s after %.2fs", session.addr, elapsed)
+            self.safe_send(session, status_packet("LOGIN_TIMEOUT", "Login timed out"))
+            session.alive = False
+            self._close_socket(session.sock)
+            return True
+        return False
+
     def worker_loop(self, session):
         """Per-client worker thread: TLS handshake, framed reads, timeouts, and cleanup.
 
-        Integration hook (G4-B): plugs in full packet handling and chunked HISTORY logic.
+        Integration hook (G4-B): plugs in full packet handling and HISTORY logic.
         """
         try:
             if not self._perform_tls_handshake(session):
@@ -506,29 +534,20 @@ class ChatServer:
             buf = PacketBuffer()
 
             while self._running and session.alive:
+                if self._check_login_timeout(session):
+                    break
+
                 try:
                     data = session.sock.recv(RECV_BUFSIZE)
                 except socket.timeout:
-                    now = time.time()
-                    if (
-                        session.username is None
-                        and now - session.connected_at >= LOGIN_TIMEOUT_SEC
-                    ):
-                        log.info(
-                            "Login timeout for addr=%s after %.2fs",
-                            session.addr,
-                            now - session.connected_at,
-                        )
-                        self.safe_send(
-                            session, status_packet("LOGIN_TIMEOUT", "Login timed out")
-                        )
+                    if self._check_login_timeout(session):
                         break
-                    if session.heartbeat.is_dead(now):
+                    if session.heartbeat.is_dead(time.time()):
                         log.info(
                             "Idle timeout for user=%s addr=%s after %.2fs",
                             session.username,
                             session.addr,
-                            now - session.connected_at,
+                            time.monotonic() - session.connected_at,
                         )
                         break
                     continue
@@ -536,6 +555,9 @@ class ChatServer:
                     break
 
                 if not data:
+                    break
+
+                if self._check_login_timeout(session):
                     break
 
                 session.heartbeat.on_receive(time.time())
@@ -552,6 +574,8 @@ class ChatServer:
                     break
 
                 for item in items:
+                    if self._check_login_timeout(session):
+                        return
                     if isinstance(item, ProtocolError):
                         self.safe_send(session, status_packet("BAD_PACKET", str(item)))
                         continue
