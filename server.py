@@ -141,7 +141,6 @@ class ChatServer:
         self.ip_counts = {}      # dict[str, int]: active connections per client IP
 
         self.message_queue = queue.Queue()
-        self.broadcast_queue = self.message_queue
         self.duplicate_filter = DuplicateFilter()
 
         self._listen_sock = None
@@ -302,8 +301,7 @@ class ChatServer:
             return False
         try:
             send_packet(session.sock, pkt, session.send_lock)
-            if hasattr(session, "heartbeat"):
-                session.heartbeat.on_send(time.time())
+            session.heartbeat.on_send(time.time())
             return True
         except OSError as exc:
             log.debug("Send failed for addr=%s user=%s: %s", session.addr, session.username, exc)
@@ -656,15 +654,17 @@ class ChatServer:
         pkt_type = pkt.get("type", "")
         ack_pkt = make_packet("ACK", sender=SERVER_NAME, msg_id=msg_id)
 
-        if self.duplicate_filter.seen(msg_id):
-            log.debug("Duplicate msg_id=%s from user=%s (filter hit)", msg_id, sender)
-            if session is not None and session.alive:
-                self.safe_send(session, ack_pkt)
-            return
-
+        # Persist to SQLite first so a storage error never marks msg_id as seen.
         saved = self.db.save_message(msg_id, sender, receiver, timestamp, payload, created_at)
-        if not saved:
-            log.debug("Duplicate msg_id=%s from user=%s (db hit)", msg_id, sender)
+        already_seen = self.duplicate_filter.seen(msg_id)
+        if not saved or already_seen:
+            log.debug(
+                "Duplicate msg_id=%s from user=%s (saved=%s seen=%s)",
+                msg_id,
+                sender,
+                saved,
+                already_seen,
+            )
             if session is not None and session.alive:
                 self.safe_send(session, ack_pkt)
             return
