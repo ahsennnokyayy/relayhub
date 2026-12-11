@@ -18,14 +18,17 @@ import time
 from database import Database
 from protocol import (
     DEFAULT_PORT,
+    HISTORY_LIMIT,
     IDLE_TIMEOUT_SEC,
     LOGIN_TIMEOUT_SEC,
     MAX_CLIENTS,
     MAX_PER_IP,
+    MAX_TEXT_CHARS,
     PING_INTERVAL_SEC,
     RECV_BUFSIZE,
     SERVER_NAME,
     ProtocolError,
+    history_packets,
     make_packet,
     now_hhmmss,
     status_packet,
@@ -298,6 +301,7 @@ class ChatServer:
             return False
         try:
             send_packet(session.sock, pkt, session.send_lock)
+            session.heartbeat.on_send(time.time())
             return True
         except OSError as exc:
             log.debug("Send failed for addr=%s user=%s: %s", session.addr, session.username, exc)
@@ -407,11 +411,24 @@ class ChatServer:
             self._close_socket(session.sock)
             return False
 
+    def _send_history(self, session):
+        """Fetch recent history for session.username and send HISTORY packet(s)."""
+        if session.username is None or not session.alive:
+            return False
+        messages = self.db.get_recent_history(session.username, limit=HISTORY_LIMIT)
+        try:
+            packets = history_packets(messages)
+        except ProtocolError as exc:
+            log.error("Failed to build HISTORY packets for user=%s: %s", session.username, exc)
+            return True
+        for hist_pkt in packets:
+            if not self.safe_send(session, hist_pkt):
+                return False
+        return True
+
     def _send_login_history(self, session):
-        """Integration hook (G4-B): send recent HISTORY packet right after LOGIN_OK."""
-        # TODO(G4-B): query self.db.get_recent_history(session.username) and send
-        # the HISTORY packet safely within MAX_LINE_BYTES.
-        return
+        """Send recent HISTORY packet(s) right after LOGIN_OK."""
+        return self._send_history(session)
 
     def _handle_login(self, session, pkt):
         """Authenticate or register a client from a LOGIN packet and handle KICKED eviction."""
@@ -461,25 +478,65 @@ class ChatServer:
             return False
         log.info("User logged in: user=%s addr=%s mode=%s", username, session.addr, mode)
 
-        self._send_login_history(session)
+        if not self._send_login_history(session):
+            return False
         self.broadcast(status_packet("JOIN", username), exclude=username)
         self.broadcast(status_packet("USER_LIST", users=online_users), exclude=username)
         return True
 
     def handle_chat_packet(self, session, pkt):
-        """Integration hook (G4-B): rate-limit, sanitize, validate receiver, and enqueue message."""
-        # TODO(G4-B): enforce RateLimiter (unless self.test_mode), sanitize_text,
-        # verify receiver exists for MSG_PRIVATE, overwrite sender & timestamp (S6),
-        # and call self.message_queue.put((session, pkt, time.time())).
-        _ = (sanitize_text, now_hhmmss)
-        log.debug("Received chat packet hook for user=%s type=%s", session.username, pkt.get("type"))
+        """Rate-limit, sanitize, validate receiver, overwrite metadata, and enqueue chat packet."""
+        if session.username is None:
+            self.safe_send(session, status_packet("NOT_AUTH", "Not authenticated"))
+            return True
+
+        if not self.test_mode and not session.rate_limiter.allow():
+            log.warning("Rate limit exceeded for user=%s addr=%s", session.username, session.addr)
+            self.safe_send(session, status_packet("RATE_LIMIT", "Rate limit exceeded"))
+            return True
+
+        clean_text = sanitize_text(pkt.get("payload", ""))
+        if not 1 <= len(clean_text) <= MAX_TEXT_CHARS:
+            self.safe_send(session, status_packet("BAD_PACKET", "Invalid message length"))
+            return True
+
+        pkt_type = pkt.get("type")
+        receiver = pkt.get("receiver", "")
+        if pkt_type == "MSG_PRIVATE":
+            if not receiver or not self.db.user_exists(receiver):
+                self.safe_send(
+                    session,
+                    status_packet("UNKNOWN_USER", f"Unknown user: {receiver}"),
+                )
+                return True
+        elif pkt_type == "MSG_BROADCAST":
+            receiver = ""
+        else:
+            self.safe_send(session, status_packet("BAD_PACKET", "Unsupported chat packet type"))
+            return True
+
+        msg_id = pkt.get("msg_id", "")
+        if not msg_id:
+            self.safe_send(session, status_packet("BAD_PACKET", "Missing msg_id"))
+            return True
+
+        # Enforce server-authoritative sender and timestamp (S6).
+        clean_pkt = make_packet(
+            pkt_type,
+            sender=session.username,
+            receiver=receiver,
+            payload=clean_text,
+            msg_id=msg_id,
+            timestamp=now_hhmmss(),
+        )
+        self.message_queue.put((session, clean_pkt, time.time()))
         return True
 
-    def handle_history_request(self, session):
-        """Integration hook (G4-B): respond to an explicit HISTORY packet."""
-        # TODO(G4-B): fetch recent history and send HISTORY response.
-        log.debug("Received HISTORY request hook for user=%s", session.username)
-        return True
+    def handle_history_request(self, session, pkt=None):
+        """Respond to an explicit HISTORY request from an authenticated client."""
+        _ = pkt
+        log.debug("Serving HISTORY request for user=%s", session.username)
+        return self._send_history(session)
 
     def handle_packet(self, session, pkt):
         """Validate and dispatch one decoded packet from a client worker thread.
@@ -588,15 +645,48 @@ class ChatServer:
     worker = worker_loop
 
     def process_queued_message(self, session, pkt, created_at):
-        """Integration hook (G4-C): persist message, ACK sender, then broadcast/route."""
-        # TODO(G4-C): check self.duplicate_filter.seen(msg_id) / self.db.save_message(...),
-        # send ACK to `session`, and route MSG_BROADCAST / MSG_PRIVATE.
-        _ = (session, pkt, created_at)
+        """Persist message before broadcasting, send ACK to sender, and route to recipients."""
+        msg_id = pkt.get("msg_id", "")
+        sender = pkt.get("sender", "")
+        receiver = pkt.get("receiver", "")
+        timestamp = pkt.get("timestamp", "")
+        payload = pkt.get("payload", "")
+        pkt_type = pkt.get("type", "")
+        ack_pkt = make_packet("ACK", sender=SERVER_NAME, msg_id=msg_id)
+
+        # Persist to SQLite first so a storage error never marks msg_id as seen.
+        saved = self.db.save_message(msg_id, sender, receiver, timestamp, payload, created_at)
+        already_seen = self.duplicate_filter.seen(msg_id)
+        if not saved or already_seen:
+            log.debug(
+                "Duplicate msg_id=%s from user=%s (saved=%s seen=%s)",
+                msg_id,
+                sender,
+                saved,
+                already_seen,
+            )
+            if session is not None and session.alive:
+                self.safe_send(session, ack_pkt)
+            return
+
+        # Store-before-broadcast: SQLite commit completed; ACK sender then deliver.
+        if session is not None and session.alive:
+            self.safe_send(session, ack_pkt)
+
+        if pkt_type == "MSG_BROADCAST":
+            self.broadcast(pkt, exclude=sender)
+        elif pkt_type == "MSG_PRIVATE":
+            with self.clients_lock:
+                target_session = self.sessions.get(receiver)
+            if target_session is not None and receiver != sender:
+                self.safe_send(target_session, pkt)
+        else:
+            log.warning("Dispatcher received unexpected packet type=%s", pkt_type)
 
     def dispatcher_loop(self):
-        """Single dispatcher thread consuming message_queue in FIFO order.
+        """Single dispatcher thread consuming message_queue in strict FIFO order.
 
-        Integration hook (G4-C): implements store-before-broadcast ordering.
+        Enforces store-before-broadcast ordering and exits cleanly on None sentinel.
         """
         while self._running:
             try:
@@ -604,14 +694,15 @@ class ChatServer:
             except queue.Empty:
                 continue
 
-            if item is None:
-                break
-
             try:
+                if item is None:
+                    break
                 session, pkt, created_at = item
                 self.process_queued_message(session, pkt, created_at)
             except Exception as exc:
                 log.exception("Dispatcher error while processing message: %s", exc)
+            finally:
+                self.message_queue.task_done()
 
     # Alias matching the original stub signature.
     dispatcher = dispatcher_loop
