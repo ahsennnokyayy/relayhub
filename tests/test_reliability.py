@@ -1,146 +1,107 @@
-"""Unit tests for client_net.py (Group 3). Uses a tiny fake server in a thread."""
+"""Unit tests for reliability.py (Group 3)."""
 
 import os
-import queue
-import socket
+import random
 import sys
-import threading
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from client_net import ClientConnection
-from protocol import encode_packet, make_packet, status_packet
-from reliability import PacketBuffer
+from protocol import MAX_LINE_BYTES, ProtocolError, encode_packet, make_packet
+from reliability import (
+    DuplicateFilter, Heartbeat, PacketBuffer, PendingTracker, backoff_delay,
+)
+
+MSG_ID = "a" * 32
 
 
-class FakeServer:
-    """Accepts connections, answers LOGIN with LOGIN_OK and MSG_* with ACK."""
+def pkt(text="hi", msg_id=MSG_ID):
+    """Return a broadcast packet for tests."""
+    return make_packet("MSG_BROADCAST", sender="ali", payload=text, msg_id=msg_id)
 
-    def __init__(self, drop_first=False, login_reply="LOGIN_OK"):
-        self.drop_first = drop_first
-        self.login_reply = login_reply
-        self.logins = []
-        self.stopping = threading.Event()
-        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(5)
-        self.listener.settimeout(0.2)
-        self.port = self.listener.getsockname()[1]
-        self.count = 0
-        threading.Thread(target=self._accept_loop, daemon=True).start()
 
-    def _accept_loop(self):
-        while not self.stopping.is_set():
-            try:
-                conn, _ = self.listener.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            n = self.count
-            self.count += 1
-            threading.Thread(target=self._handle, args=(conn, n), daemon=True).start()
-
-    def _handle(self, conn, n):
-        conn.settimeout(0.2)
+class TestPacketBuffer(unittest.TestCase):
+    def test_two_packets_in_one_feed(self):
         buf = PacketBuffer()
-        while not self.stopping.is_set():
-            try:
-                data = conn.recv(4096)
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            if not data:
-                break
-            for pkt in buf.feed(data):
-                if pkt["type"] == "LOGIN":
-                    self.logins.append(pkt["payload"])
-                    conn.sendall(encode_packet(
-                        status_packet(self.login_reply, "x", users=["ali", "ayse"])))
-                    if self.drop_first and n == 0:
-                        conn.close()
-                        return
-                elif pkt["type"] in ("MSG_BROADCAST", "MSG_PRIVATE"):
-                    conn.sendall(encode_packet(
-                        make_packet("ACK", sender="SERVER", msg_id=pkt["msg_id"])))
-        conn.close()
+        data = encode_packet(pkt("bir")) + encode_packet(pkt("iki"))
+        result = buf.feed(data)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["payload"], "bir")
+        self.assertEqual(result[1]["payload"], "iki")
 
-    def close(self):
-        self.stopping.set()
-        self.listener.close()
+    def test_split_inside_multibyte_character(self):
+        buf = PacketBuffer()
+        data = encode_packet(pkt("Merhaba şişe"))
+        cut = data.index("ş".encode("utf-8")) + 1  # middle of the 2-byte character
+        out = buf.feed(data[:cut]) + buf.feed(data[cut:cut + 5]) + buf.feed(data[cut + 5:])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["payload"], "Merhaba şişe")
 
+    def test_line_too_long(self):
+        buf = PacketBuffer()
+        with self.assertRaises(ProtocolError) as ctx:
+            buf.feed(b"x" * (MAX_LINE_BYTES + 1) + b"\n")
+        self.assertEqual(ctx.exception.code, "LINE_TOO_LONG")
+        with self.assertRaises(ProtocolError):
+            PacketBuffer().feed(b"y" * (MAX_LINE_BYTES + 1))  # no newline at all
 
-def wait_for(q, name, timeout=8.0):
-    """Return the first event called `name`, plus every event seen on the way."""
-    seen = []
-    while True:
-        try:
-            ev = q.get(timeout=timeout)
-        except queue.Empty:
-            raise AssertionError(f"no {name!r} event; saw {seen}")
-        seen.append(ev)
-        if ev[0] == name:
-            return ev, seen
+    def test_bad_json_and_empty_lines(self):
+        out = PacketBuffer().feed(b"\n{bozuk\n" + encode_packet(pkt()))
+        self.assertEqual(len(out), 2)
+        self.assertIsInstance(out[0], ProtocolError)
+        self.assertIsInstance(out[1], dict)
 
 
-class TestClientConnection(unittest.TestCase):
-    def setUp(self):
-        self.events = queue.Queue()
-        self.conns = []
+class TestPendingTracker(unittest.TestCase):
+    def test_retry_then_expire(self):
+        t = PendingTracker()
+        t.add(pkt(), 100.0)
+        self.assertEqual(t.due_for_retry(104.0), [])
+        for i in range(3):
+            self.assertEqual(len(t.due_for_retry(105.0 + 5 * i)), 1)
+        self.assertEqual(t.due_for_retry(120.0), [])
+        self.assertEqual(t.expired(119.0), [])
+        self.assertEqual(t.expired(120.0), [MSG_ID])
+        self.assertEqual(t.all_pending(), [])
 
-    def tearDown(self):
-        for c in self.conns:
-            c.logout()
+    def test_ack_removes(self):
+        t = PendingTracker()
+        t.add(pkt(), 0.0)
+        self.assertTrue(t.ack(MSG_ID))
+        self.assertFalse(t.ack(MSG_ID))
+        self.assertEqual(t.due_for_retry(100.0), [])
+        self.assertEqual(t.expired(100.0), [])
 
-    def make(self, server, mode="login"):
-        conn = ClientConnection("127.0.0.1", server.port, "ayse", "secret1", mode, self.events)
-        self.conns.append(conn)
-        return conn
 
-    def test_reconnects_after_server_drops_connection(self):
-        server = FakeServer(drop_first=True)
-        self.addCleanup(server.close)
-        self.make(server, mode="register").start()
-        ev, _ = wait_for(self.events, "login_ok")
-        self.assertEqual(ev[1], ["ali", "ayse"])
-        wait_for(self.events, "disconnected")
-        wait_for(self.events, "reconnecting")
-        wait_for(self.events, "reconnected")
-        # first LOGIN uses the given mode, reconnects always use "login"
-        self.assertEqual([p["mode"] for p in server.logins], ["register", "login"])
+class TestDuplicateFilter(unittest.TestCase):
+    def test_seen_and_eviction(self):
+        f = DuplicateFilter(maxlen=1000)
+        self.assertFalse(f.seen("id0"))
+        self.assertTrue(f.seen("id0"))
+        for i in range(1, 1001):
+            f.seen(f"id{i}")
+        self.assertFalse(f.seen("id0"))  # oldest was forgotten
 
-    def test_send_chat_gets_ack_and_rtt(self):
-        server = FakeServer()
-        self.addCleanup(server.close)
-        conn = self.make(server)
-        conn.start()
-        wait_for(self.events, "login_ok")
-        msg_id = conn.send_chat("Merhaba şğ 😀")
-        ev, _ = wait_for(self.events, "ack")
-        self.assertEqual(ev[1], msg_id)
-        self.assertEqual(len(conn.rtt_log), 1)
-        self.assertEqual(conn.rtt_log[0][0], msg_id)
-        self.assertGreater(conn.rtt_log[0][2], 0)
 
-    def test_login_fail_ends_without_retry(self):
-        server = FakeServer(login_reply="LOGIN_FAIL")
-        self.addCleanup(server.close)
-        self.make(server).start()
-        ev, _ = wait_for(self.events, "login_fail")
-        self.assertEqual(ev[1], "LOGIN_FAIL")
-        self.assertTrue(self.events.empty())
+class TestBackoffAndHeartbeat(unittest.TestCase):
+    def test_backoff_ranges(self):
+        bases = [1, 2, 4, 8, 16, 30, 30, 30]
+        for attempt, base in enumerate(bases):
+            for _ in range(50):
+                d = backoff_delay(attempt, random)
+                self.assertGreaterEqual(d, base * 0.8)
+                self.assertLessEqual(d, base * 1.2)
 
-    def test_unreachable_server_reports_login_fail(self):
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()  # nothing listens on this port now
-        conn = ClientConnection("127.0.0.1", port, "ayse", "secret1", "login", self.events)
-        conn.start()
-        ev, _ = wait_for(self.events, "login_fail")
-        self.assertEqual(ev[1], "CONNECT_FAILED")
+    def test_heartbeat(self):
+        h = Heartbeat()
+        h.on_send(0.0)
+        h.on_receive(0.0)
+        self.assertFalse(h.needs_ping(14.9))
+        self.assertTrue(h.needs_ping(15.0))
+        self.assertFalse(h.is_dead(44.9))
+        self.assertTrue(h.is_dead(45.0))
+        h.on_receive(40.0)
+        self.assertFalse(h.is_dead(60.0))
 
 
 if __name__ == "__main__":
