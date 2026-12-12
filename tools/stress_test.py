@@ -11,6 +11,7 @@ RTT CSV (--out): client, msg_id, packet_bytes, t_send, t_ack, rtt_ms
     One row per ACKed message; losses are reported in the summary. t_send is seconds since all
     clients were released together; t_ack = t_send + rtt_ms / 1000.
     rtt_ms comes from ClientConnection.rtt_log (send to ACK, includes the server's SQLite write).
+    packet_bytes is the encoded MSG_BROADCAST line, measured when the message is sent.
     A retransmitted message (GOREVLER 3B) has an empty rtt_ms and t_ack is the time its "ack"
     event was read: it counts in throughput but not in the RTT statistics.
     Throughput = all ACKed bytes x 8 / (last t_ack - first t_send).
@@ -37,7 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from client_net import ClientConnection  # noqa: E402
 from protocol import (  # noqa: E402
     ACK_TIMEOUT_SEC, DEFAULT_PORT, LOGIN_TIMEOUT_SEC, MAX_CLIENTS, MAX_RETRIES,
-    MAX_TEXT_CHARS,
+    MAX_TEXT_CHARS, encode_packet, make_packet,
 )
 
 log = logging.getLogger(__name__)
@@ -84,6 +85,7 @@ class ClientRun:
         self.logged_in = False
         self.error = ""
         self.sent = {}  # msg_id -> perf_counter() just before send_chat
+        self.sizes = {}  # msg_id -> encoded packet size in bytes, measured at send time
         self.acked = {}  # msg_id -> perf_counter() when its "ack" event was read
         self.received = []  # (msg_id, perf_counter()) for chat messages from other clients
         self.rtt_log = []  # copy of ClientConnection.rtt_log after logout
@@ -126,6 +128,12 @@ def make_password(username):
 def build_text(username, seq, size):
     """Return a message of exactly `size` characters that starts with a readable tag."""
     return f"{username}:{seq:06d}:".ljust(size, "x")[:size]
+
+
+def packet_size(username, text, msg_id):
+    """Return the size in bytes of the encoded MSG_BROADCAST line that carries `text`."""
+    return len(encode_packet(make_packet("MSG_BROADCAST", sender=username, payload=text,
+                                         msg_id=msg_id)))
 
 
 def e2e_path(out):
@@ -267,6 +275,7 @@ def send_messages(run, cfg, stop):
         t_send = time.perf_counter()
         msg_id = run.conn.send_chat(text)
         run.sent[msg_id] = t_send
+        run.sizes[msg_id] = packet_size(run.username, text, msg_id)
         pending.add(msg_id)
         if cfg.mode == MODE_STOPWAIT:
             collect_acks(run, pending, stop)
@@ -358,29 +367,33 @@ def run_clients(cfg):
 
 def valid_rtt(value):
     """Return True if an rtt_log RTT value is a finite, non-negative number."""
-    return isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
 
 
 def build_rows(runs, t0):
-    """Return one RTT CSV row per ACKed message by send time; rtt_ms None if retransmitted."""
+    """Return one RTT CSV row per ACKed message by send time; rtt_ms None if retransmitted.
+
+    ClientConnection.rtt_log holds only first-send RTTs (GOREVLER 3B), so an ACKed message
+    without an entry was retransmitted. Its size comes from run.sizes.
+    """
     rows = []
     for run in runs:
-        sent, acked = dict(run.sent), dict(run.acked)
+        sent, acked, sizes = dict(run.sent), dict(run.acked), dict(run.sizes)
         first_rtt = {}  # msg_id -> (packet_bytes, rtt_ms) of the first send
-        sizes = {}  # msg_id -> packet_bytes from any rtt_log entry, retransmissions included
+        invalid = set()  # msg_ids whose rtt_log entry has an unusable RTT
         repeated = 0
+        run.retransmitted = 0
         for entry in list(run.rtt_log):
             if len(entry) < 3 or entry[0] not in sent:
                 continue
-            msg_id, packet_bytes, rtt_ms = entry[0], entry[1], entry[2]
-            sizes.setdefault(msg_id, packet_bytes)
-            # GOREVLER 3B: only the first send's RTT counts; retransmissions are flagged.
-            if (len(entry) > 3 and entry[3]) or not valid_rtt(rtt_ms):
-                continue
-            if msg_id in first_rtt:
+            msg_id, packet_bytes, rtt_ms = entry[:3]
+            if not valid_rtt(rtt_ms):
+                invalid.add(msg_id)
+            elif msg_id in first_rtt:
                 repeated += 1
-                continue
-            first_rtt[msg_id] = (packet_bytes, rtt_ms)
+            else:
+                first_rtt[msg_id] = (packet_bytes, rtt_ms)
         for msg_id, t_ack_abs in acked.items():
             if msg_id not in sent:
                 continue
@@ -390,13 +403,16 @@ def build_rows(runs, t0):
                 rows.append((run.username, msg_id, packet_bytes, t_send,
                              t_send + rtt_ms / MS_PER_SEC, rtt_ms))
             elif msg_id in sizes:
-                run.retransmitted += 1
+                if msg_id not in invalid:
+                    run.retransmitted += 1
                 rows.append((run.username, msg_id, sizes[msg_id], t_send, t_ack_abs - t0, None))
             else:
-                log.warning("client %s: ACKed %s has no rtt_log entry; size unknown",
-                            run.username, msg_id)
+                log.warning("client %s: ACKed %s has no recorded size", run.username, msg_id)
         if repeated:
             log.warning("client %s: %d repeated rtt_log entries ignored", run.username, repeated)
+        if invalid:
+            log.warning("client %s: %d rtt_log entries with an invalid RTT ignored",
+                        run.username, len(invalid))
     rows.sort(key=lambda row: row[3])
     return rows
 

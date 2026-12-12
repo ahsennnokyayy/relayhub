@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
                                 "tools"))
 
 import stress_test as st  # noqa: E402
+from protocol import encode_packet, make_packet, new_msg_id  # noqa: E402
 
 try:
     import plot_results as pr  # noqa: E402
@@ -29,10 +30,11 @@ except ModuleNotFoundError as exc:
     pr = None
 
 
-def make_run(username, sent, acked, rtt_log):
-    """Return a ClientRun filled with send times, ACK times and rtt_log entries."""
+def make_run(username, sent, acked, rtt_log, sizes=None):
+    """Return a ClientRun filled with send times, sizes, ACK times and rtt_log entries."""
     run = st.ClientRun(username)
     run.sent = dict(sent)
+    run.sizes = dict(sizes or {})
     run.acked = dict(acked)
     run.rtt_log = list(rtt_log)
     return run
@@ -53,6 +55,16 @@ class TestHelpers(unittest.TestCase):
                 self.assertEqual(len(text), size)
                 self.assertTrue(text.startswith("stress_07:000003:"))
         self.assertEqual(len(st.build_text("stress_07", 3, 5)), 5)
+
+    def test_packet_size(self):
+        """Packet size counts UTF-8 bytes: an ASCII letter adds one byte, a Turkish letter two."""
+        msg_id = new_msg_id()
+        base = st.packet_size("stress_01", "a" * 200, msg_id)
+        self.assertEqual(base, len(encode_packet(make_packet(
+            "MSG_BROADCAST", sender="stress_01", payload="a" * 200, msg_id=msg_id,
+            timestamp="00:00:00"))))
+        self.assertEqual(st.packet_size("stress_01", "a" * 201, msg_id), base + 1)
+        self.assertEqual(st.packet_size("stress_01", "a" * 200 + "ş", msg_id), base + 2)
 
     def test_e2e_path(self):
         """The end-to-end CSV sits next to the RTT CSV with the _e2e suffix."""
@@ -95,7 +107,7 @@ class TestStatistics(unittest.TestCase):
         """Only finite, non-negative numbers are accepted as RTT values."""
         self.assertTrue(st.valid_rtt(0))
         self.assertTrue(st.valid_rtt(12.5))
-        for bad in (-1.0, math.nan, math.inf, "5", None):
+        for bad in (-1.0, math.nan, math.inf, "5", None, True):
             with self.subTest(value=bad):
                 self.assertFalse(st.valid_rtt(bad))
 
@@ -103,11 +115,12 @@ class TestStatistics(unittest.TestCase):
 class TestRows(unittest.TestCase):
 
     def test_build_rows(self):
-        """Every ACKed message gets a row; a flagged resend has no RTT but keeps its size."""
+        """Every ACKed message gets a row; a resend has no rtt_log entry, so no RTT."""
         run = make_run("stress_01",
                        sent={"a": 10.0, "b": 10.5, "c": 11.0},
                        acked={"a": 10.05, "b": 13.0},
-                       rtt_log=[("a", 300, 20.0), ("b", 310, 2500.0, True)])
+                       rtt_log=[("a", 300, 20.0)],
+                       sizes={"a": 300, "b": 310, "c": 320})
         rows = st.build_rows([run], t0=10.0)
         self.assertEqual(len(rows), 2)  # "c" was never ACKed
         client, msg_id, packet_bytes, t_send, t_ack, rtt_ms = rows[0]
@@ -119,6 +132,25 @@ class TestRows(unittest.TestCase):
         self.assertIsNone(rows[1][5])
         self.assertAlmostEqual(rows[1][4], 3.0)
         self.assertEqual(run.retransmitted, 1)
+
+    def test_build_rows_bad_rtt_log_entries(self):
+        """The first valid entry wins; an invalid RTT gives an empty rtt_ms, not a resend."""
+        run = make_run("stress_01", sent={"a": 0.0, "b": 0.0}, acked={"a": 0.1, "b": 0.2},
+                       rtt_log=[("a", 300, 10.0), ("a", 300, 99.0), ("b", 300, math.nan)],
+                       sizes={"a": 300, "b": 300})
+        with self.assertLogs(st.log, level="WARNING") as logs:
+            rows = st.build_rows([run], t0=0.0)
+            st.build_rows([run], t0=0.0)  # a second call must not count twice
+        self.assertEqual([(r[1], r[5]) for r in rows], [("a", 10.0), ("b", None)])
+        self.assertEqual(run.retransmitted, 0)
+        self.assertTrue(any("repeated" in line for line in logs.output))
+        self.assertTrue(any("invalid RTT" in line for line in logs.output))
+
+    def test_build_rows_skips_unknown_size(self):
+        """An ACKed message with neither an RTT entry nor a recorded size is left out."""
+        run = make_run("stress_01", sent={"a": 0.0}, acked={"a": 0.5}, rtt_log=[])
+        with self.assertLogs(st.log, level="WARNING"):
+            self.assertEqual(st.build_rows([run], t0=0.0), [])
 
     def test_build_e2e_rows(self):
         """A delivery counts once; own messages and unknown msg_ids are ignored."""
