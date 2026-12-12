@@ -2,14 +2,17 @@
 
 Owner: Group 1
 Planned tests (GOREVLER.md section 3 and 5): Register, get_user, duplicate msg_id, history visibility, SQL injection text.
+Role tests (PROTOKOL.md v1.1): default role, set_role, unknown role, old chat.db without a role column.
 Run all tests from the repository root:  python -m unittest discover tests -v
 """
 
+import os
 import sqlite3
+import tempfile
 import unittest
 
 from database import Database
-from protocol import SALT_BYTES, new_msg_id
+from protocol import DEFAULT_ROLE, ROLES, SALT_BYTES, new_msg_id
 
 # Fixed bytes instead of a real PBKDF2 hash: these tests check storage, not hashing,
 # and a real hash would make every test about 0.1 s slower.
@@ -104,6 +107,59 @@ class TestDatabase(unittest.TestCase):
         self.assertTrue(self.db.user_exists("ali"))
         # The same trick in a username field only finds nothing.
         self.assertIsNone(self.db.get_user("x' OR '1'='1"))
+
+    def test_default_role(self):
+        """A new user gets the role 'user'; an unknown user has no role (None)."""
+        self.db.register_user("ali", SALT, PASSWORD_HASH)
+        self.assertEqual(self.db.get_role("ali"), DEFAULT_ROLE)
+        self.assertIsNone(self.db.get_role("veli"))
+
+    def test_set_role(self):
+        """set_role changes the role of an existing user and returns False for an unknown user."""
+        self.db.register_user("ali", SALT, PASSWORD_HASH)
+        for role in ROLES:
+            self.assertTrue(self.db.set_role("ali", role))
+            self.assertEqual(self.db.get_role("ali"), role)
+        self.assertFalse(self.db.set_role("veli", "viewer"))
+        self.assertIsNone(self.db.get_role("veli"))
+
+    def test_set_role_rejects_unknown_role(self):
+        """A role that is not in ROLES is never stored."""
+        self.db.register_user("ali", SALT, PASSWORD_HASH)
+        with self.assertRaises(ValueError):
+            self.db.set_role("ali", "superuser")
+        self.assertEqual(self.db.get_role("ali"), DEFAULT_ROLE)
+
+
+class TestOldDatabaseFile(unittest.TestCase):
+    """A chat.db made before PROTOKOL.md v1.1 has no role column and must still open."""
+
+    def test_old_file_gets_role_column(self):
+        """init_db adds the role column; old users become 'user' and keep their login data."""
+        # This test needs a real file, because the old table must exist before init_db runs.
+        # TemporaryDirectory deletes the file when the test ends.
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "chat.db")
+
+            # Build an old (v1.0) users table by hand: no role column.
+            old = sqlite3.connect(path)
+            old.execute("CREATE TABLE users (username TEXT PRIMARY KEY, salt BLOB NOT NULL, "
+                        "password_hash BLOB NOT NULL, failed_attempts INTEGER NOT NULL DEFAULT 0, "
+                        "lockout_until REAL NOT NULL DEFAULT 0)")
+            old.execute("INSERT INTO users (username, salt, password_hash) VALUES (?, ?, ?)",
+                        ("ali", SALT, PASSWORD_HASH))
+            old.commit()
+            old.close()
+
+            db = Database(path)
+            db.init_db()
+            db.init_db()  # a second call must not try to add the column again
+            self.assertEqual(db.get_role("ali"), DEFAULT_ROLE)
+            self.assertTrue(db.set_role("ali", "admin"))
+            self.assertEqual(db.get_role("ali"), "admin")
+            # The old user can still log in: get_user works as before.
+            self.assertEqual(db.get_user("ali")["salt"], SALT)
+            db.close()
 
 
 if __name__ == "__main__":
