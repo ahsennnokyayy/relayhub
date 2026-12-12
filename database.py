@@ -8,7 +8,7 @@ Rule: every query uses ? parameters. Every method runs inside `with self._lock:`
 import sqlite3
 import threading
 
-from protocol import HISTORY_LIMIT
+from protocol import HISTORY_LIMIT, ROLES
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -138,6 +138,28 @@ class Database:
             ).fetchall()
         # Reverse to oldest first, the order the chat window shows them.
         return [dict(row) for row in reversed(rows)]
+
+    def get_role(self, username):
+        """Return the user's role ("admin", "user" or "viewer"), or None if the user does not exist."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT role FROM users WHERE username = ?", (username,)
+            ).fetchone()
+            return row["role"] if row is not None else None
+
+    def set_role(self, username, role):
+        """Change the user's role. Return False if the user does not exist."""
+        # The server checks the role with validate_packet first; this is a second guard
+        # so that a wrong value can never be stored in the database.
+        if role not in ROLES:
+            raise ValueError(f"unknown role: {role!r}")
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE users SET role = ? WHERE username = ?", (role, username)
+            )
+            self._conn.commit()
+            # rowcount = number of changed rows: 0 means there is no such user.
+            return cursor.rowcount == 1
 
     def count_messages(self):
         """Return the number of stored messages (used by the stress test)."""
