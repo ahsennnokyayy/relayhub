@@ -271,6 +271,8 @@ class ClientConnection:
         """Announce the login (or reconnect) and resend unacknowledged messages."""
         if self._ever_logged_in:
             self._emit("reconnected")
+            # The user list may have changed while we were offline: refresh it.
+            self._emit("users", payload.get("users", []))
         else:
             self._emit("login_ok", payload.get("users", []))
         self._ever_logged_in = True

@@ -58,7 +58,8 @@ class FakeServer:
                 if pkt["type"] == "LOGIN":
                     self.logins.append(pkt["payload"])
                     conn.sendall(encode_packet(
-                        status_packet(self.login_reply, "x", users=["ali", "ayse"])))
+                        status_packet(self.login_reply, "x",
+                                      users=["ali", "ayse"] if n == 0 else ["ayse"])))
                     if self.drop_first and n == 0:
                         conn.close()
                         return
@@ -108,6 +109,9 @@ class TestClientConnection(unittest.TestCase):
         wait_for(self.events, "disconnected")
         wait_for(self.events, "reconnecting")
         wait_for(self.events, "reconnected")
+        # the LOGIN_OK of the reconnect lists only "ayse" ("ali" left while we were offline)
+        ev, _ = wait_for(self.events, "users")
+        self.assertEqual(ev[1], ["ayse"])
         # first LOGIN uses the given mode, reconnects always use "login"
         self.assertEqual([p["mode"] for p in server.logins], ["register", "login"])
 
