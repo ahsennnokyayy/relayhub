@@ -202,6 +202,23 @@ class TestUsersJoinLeaveKickedAndArgs(unittest.TestCase):
         self.assertNotIn("mehmet", self.state.online_users)
         self.assertIn("left the chat", self.state.conversations[""][-1]["line"])
 
+    def test_private_chat_stays_in_visible_rows_after_peer_leaves(self):
+        self.state.handle_event(("join", "mehmet"))
+        self.state.add_own_message(new_msg_id(), "Selam", "mehmet", "14:00:00")
+        self.state.handle_event(("leave", "mehmet"))
+        self.assertNotIn("mehmet", self.state.online_users)
+        visible_keys = [key for key, _label, _unread in self.state.visible_rows()]
+        self.assertIn("mehmet", visible_keys)
+
+    def test_incoming_private_chat_stays_in_visible_rows_after_peer_leaves(self):
+        self.state.handle_event(("join", "mehmet"))
+        pkt = make_pkt("mehmet", "Merhaba", receiver="ayse", ptype="MSG_PRIVATE")
+        self.state.handle_event(("message", pkt))
+        self.state.handle_event(("leave", "mehmet"))
+        self.assertNotIn("mehmet", self.state.online_users)
+        visible_keys = [key for key, _label, _unread in self.state.visible_rows()]
+        self.assertEqual(visible_keys.count("mehmet"), 1)
+
     def test_status_event_adds_system_line(self):
         result = self.state.handle_event(("status", "RATE_LIMIT", "Rate limit exceeded"))
         self.assertEqual(result["code"], "RATE_LIMIT")

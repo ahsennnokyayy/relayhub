@@ -152,7 +152,7 @@ class ChatState:
         entry = self._append_message(key, pkt, mine, status=status)
         if count_unread and key != self.active:
             self.unread[key] = self.unread.get(key, 0) + 1
-        if key not in self.online_users and key != GENERAL:
+        if key != GENERAL:
             self.offline_with_history.add(key)
         return key, entry
 
@@ -175,6 +175,8 @@ class ChatState:
         }
         if msg_id:
             self.seen_ids[key].add(msg_id)
+        if key != GENERAL:
+            self.offline_with_history.add(key)
         return key, self._append_message(key, pkt, mine=True)
 
     def add_system_line(self, key, text):
