@@ -79,22 +79,27 @@ connect to, and keeps running until you press **Ctrl+C**.
 ### Opening the port in Windows Defender Firewall
 
 On the server's PC, other computers on the same network can only reach it once an inbound rule
-allows TCP port 5000:
+allows TCP port 5000 **and** the active network profile is set to **Private**:
 
-1. Open **Windows Defender Firewall with Advanced Security** (search for it in the Start menu).
+1. **Set the network profile to Private:** Windows usually marks newly joined Wi-Fi networks and
+   mobile hotspots as **Public**, which blocks incoming connections when the rule only allows
+   Private networks. Open **Settings → Network & internet → Wi-Fi** (click your active network)
+   and set **Network profile type** to **Private**.
 
-2. Click **Inbound Rules → New Rule...**
+2. Open **Windows Defender Firewall with Advanced Security** (search for it in the Start menu).
 
-3. Choose **Port**, then **Next**.
+3. Click **Inbound Rules → New Rule...**
 
-4. Choose **TCP** and type **5000** under "Specific local ports", then **Next**.
+4. Choose **Port**, then **Next**.
 
-5. Choose **Allow the connection**, then **Next**.
+5. Choose **TCP** and type **5000** under "Specific local ports", then **Next**.
 
-6. Tick **Private** only (untick **Domain** and **Public** for safety on campus/shared networks),
+6. Choose **Allow the connection**, then **Next**.
+
+7. Tick **Private** only (untick **Domain** and **Public** for safety on campus/shared networks),
    then **Next**.
 
-7. Name the rule (e.g. "RelayHub 5000") and click **Finish**.
+8. Name the rule (e.g. "RelayHub 5000") and click **Finish**.
 
 *(Insert a screenshot of the finished rule here for the report — see section 8.)*
 
@@ -167,7 +172,8 @@ ever opening a Tkinter window, so they also run on a server or CI machine with n
 
   * Check that the server is running and printed a "listening" message.
 
-  * Check the Windows Defender Firewall inbound rule for TCP 5000 (section 3) is enabled.
+  * Check that the server's Wi-Fi/hotspot profile is set to **Private** and the Windows Defender
+    Firewall inbound rule for TCP 5000 (section 3) is enabled.
 
   * Make sure every computer is on the **same subnet**. If campus Wi-Fi blocks peer-to-peer
     traffic between devices (common on university networks), use a phone's mobile hotspot instead
