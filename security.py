@@ -29,12 +29,14 @@ _CHAT_TYPES = {"MSG_BROADCAST", "MSG_PRIVATE"}
 _LOGIN_MODES = {"login", "register"}
 _ADMIN_TYPES = {"KICK", "SET_ROLE"}
 
-# Which client packet types each role may send. Higher roles keep the lower ones.
-_USER_ACTIONS = frozenset({"MSG_BROADCAST", "MSG_PRIVATE", "HISTORY", "PING", "LOGOUT"})
+# Which client packet types each role may send (checked only after login).
+# viewer only reads, user also chats, admin can also kick and change roles.
+_VIEWER_ACTIONS = frozenset({"HISTORY", "PING", "LOGOUT"})
+_USER_ACTIONS = _VIEWER_ACTIONS | _CHAT_TYPES
 _PERMISSIONS = {
+    "viewer": _VIEWER_ACTIONS,
     "user": _USER_ACTIONS,
-    "moderator": _USER_ACTIONS | {"KICK"},
-    "admin": _USER_ACTIONS | {"KICK", "SET_ROLE"},
+    "admin": _USER_ACTIONS | _ADMIN_TYPES,
 }
 
 
@@ -149,8 +151,7 @@ def validate_packet(pkt, authenticated):
             return False, "BAD_PACKET"
 
     if ptype in _ADMIN_TYPES:
-        target = pkt["receiver"]
-        if not target or target.upper() == SERVER_NAME:
+        if not validate_username(pkt["receiver"]):
             return False, "BAD_PACKET"
         if ptype == "SET_ROLE" and payload not in ROLES:
             return False, "BAD_PACKET"
@@ -163,8 +164,8 @@ def validate_packet(pkt, authenticated):
 def check_permission(role, action):
     """Return True if a user with `role` may send a packet of type `action`.
 
-    Unknown roles or actions are refused. LOGIN is not listed because it is
-    sent before the role is known.
+    Call it only after login: LOGIN is not listed because it is sent before the
+    role is known. Unknown roles or actions are refused.
     """
     if not isinstance(role, str) or not isinstance(action, str):
         return False

@@ -49,9 +49,9 @@ SERVER_NAME = "SERVER"
 # --- Roles ----------------------------------------------------------------
 # KICK:     receiver = user to remove, payload = reason ("" allowed)
 # SET_ROLE: receiver = user to change, payload = new role (one of ROLES)
-ROLES = ("user", "moderator", "admin")
+ROLES = ("admin", "user", "viewer")
 DEFAULT_ROLE = "user"
-FORBIDDEN = "FORBIDDEN"          # STATUS code: sender's role may not do this
+FORBIDDEN = "FORBIDDEN"          # STATUS code: sender's role may not do this (e.g. viewer chat)
 ROLE_CHANGED = "ROLE_CHANGED"    # STATUS code: a user's role was changed
 
 
