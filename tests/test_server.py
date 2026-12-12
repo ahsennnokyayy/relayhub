@@ -10,9 +10,11 @@ import os
 import socket
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -20,20 +22,22 @@ if _ROOT not in sys.path:
 
 from database import Database
 from protocol import (
+    FORBIDDEN,
     IDLE_TIMEOUT_SEC,
     MAX_PER_IP,
     MAX_TEXT_CHARS,
     PING_INTERVAL_SEC,
     RATE_LIMIT_PER_SEC,
     RECV_BUFSIZE,
+    ROLE_CHANGED,
     decode_line,
     encode_packet,
     make_packet,
     new_msg_id,
 )
 from reliability import DuplicateFilter, Heartbeat, PacketBuffer, send_packet
-from security import RateLimiter, sanitize_text, validate_packet
-from server import ChatServer
+from security import RateLimiter, hash_password, sanitize_text, validate_packet
+from server import ChatServer, build_arg_parser, main as server_main
 
 
 class _ProbeSocket:
@@ -102,13 +106,14 @@ class TestServer(unittest.TestCase):
         except NotImplementedError as exc:
             raise unittest.SkipTest("Peer module not implemented yet") from exc
 
-    def _start_server(self, test_mode=True):
+    def _start_server(self, test_mode=True, admin_user=None, db=None):
         """Start ChatServer on 127.0.0.1 with an ephemeral port (port=0)."""
-        db = Database(":memory:")
-        db.init_db()
+        if db is None:
+            db = Database(":memory:")
+            db.init_db()
         try:
             with self._skip_if_peer_unimplemented():
-                srv = ChatServer("127.0.0.1", 0, db, test_mode=test_mode)
+                srv = ChatServer("127.0.0.1", 0, db, test_mode=test_mode, admin_user=admin_user)
         except Exception:
             db.close()
             raise
@@ -116,6 +121,12 @@ class TestServer(unittest.TestCase):
         thread.start()
         port = srv.wait_until_ready(timeout=5.0)
         return srv, thread, port
+
+    def _drain_join_and_user_list(self, sock, buf, expected_count=1):
+        """Consume JOIN and USER_LIST status pairs for newly joined peers."""
+        for _ in range(expected_count):
+            self.assertEqual(_recv_packet(sock, buf)["payload"]["code"], "JOIN")
+            self.assertEqual(_recv_packet(sock, buf)["payload"]["code"], "USER_LIST")
 
     def _login_client(self, port, username, password="secret123", mode="register"):
         """Connect, send LOGIN, and assert LOGIN_OK followed by initial HISTORY."""
@@ -742,6 +753,355 @@ class TestServer(unittest.TestCase):
                     self.assertEqual(srv.ip_counts, {})
         finally:
             for s in (sock_ali, sock_ayse):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            srv.stop()
+            thread.join(timeout=3.0)
+
+    def test_admin_cli_and_startup_or_registration_promotion(self):
+        """--admin promotes existing users on startup and promotes matching users upon registration."""
+        args = build_arg_parser().parse_args(["--admin", "ali"])
+        self.assertEqual(args.admin, "ali")
+
+        # 1. Existing user promoted on startup via main() + --admin.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "cli_admin.db")
+            seed_db = Database(db_path)
+            seed_db.init_db()
+            salt, pw_hash = hash_password("secret123")
+            seed_db.register_user("ali", salt, pw_hash)
+            self.assertEqual(seed_db.get_role("ali"), "user")
+            seed_db.close()
+
+            with (
+                mock.patch("server.configure_logging"),
+                mock.patch.object(ChatServer, "serve_forever", return_value=None),
+            ):
+                server_main(["--port", "0", "--db", db_path, "--admin", "ali"])
+
+            check_db = Database(db_path)
+            try:
+                self.assertEqual(check_db.get_role("ali"), "admin")
+            finally:
+                check_db.close()
+
+        # 2. Startup promotion in ChatServer with pre-registered user.
+        pre_db = Database(":memory:")
+        pre_db.init_db()
+        salt, pw_hash = hash_password("secret123")
+        pre_db.register_user("ali", salt, pw_hash)
+        srv1, thread1, port1 = self._start_server(test_mode=True, admin_user="ali", db=pre_db)
+        sock_ali = None
+        try:
+            self.assertEqual(srv1.db.get_role("ali"), "admin")
+            sock_ali, buf_ali, login_pkt, _ = self._login_client(port1, "ali", mode="login")
+            self.assertEqual(login_pkt["payload"]["text"], "admin")
+        finally:
+            if sock_ali is not None:
+                try:
+                    sock_ali.close()
+                except OSError:
+                    pass
+            srv1.stop()
+            thread1.join(timeout=3.0)
+
+        # 3. Auto-promotion when --admin target registers after server startup.
+        srv2, thread2, port2 = self._start_server(test_mode=True, admin_user="ayse")
+        sock_ayse = None
+        sock_ayse2 = None
+        sock_mehmet = None
+        try:
+            sock_mehmet, _, mehmet_login, _ = self._login_client(port2, "mehmet", mode="register")
+            self.assertEqual(mehmet_login["payload"]["text"], "user")
+            self.assertEqual(srv2.db.get_role("mehmet"), "user")
+
+            sock_ayse, buf_ayse, ayse_login, _ = self._login_client(port2, "ayse", mode="register")
+            self.assertEqual(ayse_login["payload"]["text"], "admin")
+            self.assertEqual(srv2.db.get_role("ayse"), "admin")
+
+            # Demoting ayse persists across subsequent normal logins.
+            _send_json(sock_ayse, make_packet("LOGOUT"))
+            _assert_socket_closed(self, sock_ayse, buf_ayse)
+            sock_ayse.close()
+            sock_ayse = None
+            srv2.db.set_role("ayse", "user")
+
+            sock_ayse2, _, ayse_relogin, _ = self._login_client(port2, "ayse", mode="login")
+            self.assertEqual(ayse_relogin["payload"]["text"], "user")
+        finally:
+            for s in (sock_ayse, sock_ayse2, sock_mehmet):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            srv2.stop()
+            thread2.join(timeout=3.0)
+
+    def test_login_ok_delivers_current_role(self):
+        """LOGIN_OK carries the user's current role in payload.text across role changes."""
+        srv, thread, port = self._start_server(test_mode=True)
+        sockets = []
+        try:
+            sock, buf, login_pkt, _ = self._login_client(port, "ali", mode="register")
+            sockets.append(sock)
+            self.assertEqual(login_pkt["payload"]["text"], "user")
+
+            for role in ("viewer", "admin"):
+                _send_json(sock, make_packet("LOGOUT"))
+                _assert_socket_closed(self, sock, buf)
+                self.assertTrue(srv.db.set_role("ali", role))
+
+                sock, buf, login_pkt, _ = self._login_client(port, "ali", mode="login")
+                sockets.append(sock)
+                self.assertEqual(login_pkt["payload"]["text"], role)
+        finally:
+            for s in sockets:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            srv.stop()
+            thread.join(timeout=3.0)
+
+    def test_viewer_messages_blocked_with_forbidden(self):
+        """Logged-in viewer cannot send MSG_BROADCAST or MSG_PRIVATE and gets STATUS FORBIDDEN."""
+        srv, thread, port = self._start_server(test_mode=True, admin_user="ali")
+        sock_ali = None
+        sock_ayse = None
+        sock_veli = None
+        try:
+            sock_ali, buf_ali, _, _ = self._login_client(port, "ali", mode="register")
+            sock_ayse, buf_ayse, _, _ = self._login_client(port, "ayse", mode="register")
+            self._drain_join_and_user_list(sock_ali, buf_ali, 1)
+
+            sock_veli, buf_veli, _, _ = self._login_client(port, "veli", mode="register")
+            self._drain_join_and_user_list(sock_ali, buf_ali, 1)
+            self._drain_join_and_user_list(sock_ayse, buf_ayse, 1)
+
+            _send_json(sock_ali, make_packet("SET_ROLE", receiver="veli", payload="viewer"))
+            role_pkt = _recv_packet(sock_veli, buf_veli)
+            self.assertEqual(role_pkt["type"], "STATUS")
+            self.assertEqual(role_pkt["payload"]["code"], ROLE_CHANGED)
+            self.assertEqual(role_pkt["payload"]["text"], "viewer")
+
+            # Broadcast attempt -> FORBIDDEN, not queued or persisted.
+            _send_json(
+                sock_veli,
+                make_packet("MSG_BROADCAST", payload="Viewer broadcast", msg_id=new_msg_id()),
+            )
+            resp1 = _recv_packet(sock_veli, buf_veli)
+            self.assertEqual(resp1["type"], "STATUS")
+            self.assertEqual(resp1["payload"]["code"], FORBIDDEN)
+
+            # Private message attempts (to existing and unknown targets) -> FORBIDDEN.
+            _send_json(
+                sock_veli,
+                make_packet("MSG_PRIVATE", receiver="ayse", payload="Viewer DM", msg_id=new_msg_id()),
+            )
+            resp2 = _recv_packet(sock_veli, buf_veli)
+            self.assertEqual(resp2["type"], "STATUS")
+            self.assertEqual(resp2["payload"]["code"], FORBIDDEN)
+
+            _send_json(
+                sock_veli,
+                make_packet("MSG_PRIVATE", receiver="hayalet", payload="Viewer DM 2", msg_id=new_msg_id()),
+            )
+            resp3 = _recv_packet(sock_veli, buf_veli)
+            self.assertEqual(resp3["type"], "STATUS")
+            self.assertEqual(resp3["payload"]["code"], FORBIDDEN)
+
+            self.assertEqual(srv.db.count_messages(), 0)
+            for s, b in ((sock_ali, buf_ali), (sock_ayse, buf_ayse)):
+                with self.assertRaises(socket.timeout):
+                    _recv_packet(s, b, timeout=0.2)
+
+            # Viewer still retains PING and HISTORY permissions.
+            _send_json(sock_veli, make_packet("PING"))
+            self.assertEqual(_recv_packet(sock_veli, buf_veli)["type"], "PONG")
+            _send_json(sock_veli, make_packet("HISTORY"))
+            self.assertEqual(_recv_packet(sock_veli, buf_veli)["type"], "HISTORY")
+        finally:
+            for s in (sock_ali, sock_ayse, sock_veli):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            srv.stop()
+            thread.join(timeout=3.0)
+
+    def test_kick_authorized_and_unauthorized_cases(self):
+        """KICK enforces admin permission, protects self/admins, reports UNKNOWN_USER, and kicks targets."""
+        srv, thread, port = self._start_server(test_mode=True, admin_user="ali")
+        sock_ali = None
+        sock_admin2 = None
+        sock_ayse = None
+        sock_veli = None
+        sock_offline = None
+        try:
+            sock_ali, buf_ali, _, _ = self._login_client(port, "ali", mode="register")
+            sock_admin2, buf_admin2, _, _ = self._login_client(port, "admin2", mode="register")
+            self._drain_join_and_user_list(sock_ali, buf_ali, 1)
+
+            sock_ayse, buf_ayse, _, _ = self._login_client(port, "ayse", mode="register")
+            self._drain_join_and_user_list(sock_ali, buf_ali, 1)
+            self._drain_join_and_user_list(sock_admin2, buf_admin2, 1)
+
+            sock_veli, buf_veli, _, _ = self._login_client(port, "veli", mode="register")
+            self._drain_join_and_user_list(sock_ali, buf_ali, 1)
+            self._drain_join_and_user_list(sock_admin2, buf_admin2, 1)
+            self._drain_join_and_user_list(sock_ayse, buf_ayse, 1)
+
+            sock_offline, buf_offline, _, _ = self._login_client(port, "offline_usr", mode="register")
+            self._drain_join_and_user_list(sock_ali, buf_ali, 1)
+            self._drain_join_and_user_list(sock_admin2, buf_admin2, 1)
+            self._drain_join_and_user_list(sock_ayse, buf_ayse, 1)
+            self._drain_join_and_user_list(sock_veli, buf_veli, 1)
+            _send_json(sock_offline, make_packet("LOGOUT"))
+            _assert_socket_closed(self, sock_offline, buf_offline)
+            sock_offline.close()
+            sock_offline = None
+            for s, b in ((sock_ali, buf_ali), (sock_admin2, buf_admin2), (sock_ayse, buf_ayse), (sock_veli, buf_veli)):
+                self.assertEqual(_recv_packet(s, b)["payload"]["code"], "LEAVE")
+                self.assertEqual(_recv_packet(s, b)["payload"]["code"], "USER_LIST")
+
+            # Promote admin2 and demote veli to viewer.
+            _send_json(sock_ali, make_packet("SET_ROLE", receiver="admin2", payload="admin"))
+            self.assertEqual(_recv_packet(sock_admin2, buf_admin2)["payload"]["code"], ROLE_CHANGED)
+            _send_json(sock_ali, make_packet("SET_ROLE", receiver="veli", payload="viewer"))
+            self.assertEqual(_recv_packet(sock_veli, buf_veli)["payload"]["code"], ROLE_CHANGED)
+
+            # Non-admins cannot KICK.
+            _send_json(sock_ayse, make_packet("KICK", receiver="veli", payload="no"))
+            self.assertEqual(_recv_packet(sock_ayse, buf_ayse)["payload"]["code"], FORBIDDEN)
+            _send_json(sock_veli, make_packet("KICK", receiver="ayse", payload="no"))
+            self.assertEqual(_recv_packet(sock_veli, buf_veli)["payload"]["code"], FORBIDDEN)
+
+            # Admin cannot kick self or another admin.
+            _send_json(sock_ali, make_packet("KICK", receiver="ali", payload="self"))
+            self.assertEqual(_recv_packet(sock_ali, buf_ali)["payload"]["code"], FORBIDDEN)
+            _send_json(sock_ali, make_packet("KICK", receiver="admin2", payload="peer admin"))
+            self.assertEqual(_recv_packet(sock_ali, buf_ali)["payload"]["code"], FORBIDDEN)
+
+            # Unknown receiver -> UNKNOWN_USER.
+            _send_json(sock_ali, make_packet("KICK", receiver="hayalet", payload="missing"))
+            self.assertEqual(_recv_packet(sock_ali, buf_ali)["payload"]["code"], "UNKNOWN_USER")
+
+            # Kicking an offline registered user is a safe no-op (no UNKNOWN_USER, no LEAVE).
+            _send_json(sock_ali, make_packet("KICK", receiver="offline_usr", payload="offline"))
+            with self.assertRaises(socket.timeout):
+                _recv_packet(sock_ali, buf_ali, timeout=0.2)
+
+            # Admin kicks online user ayse -> KICKED + closed socket + removed + LEAVE & USER_LIST.
+            _send_json(sock_ali, make_packet("KICK", receiver="ayse", payload="spamming"))
+            kicked_pkt = _recv_packet(sock_ayse, buf_ayse)
+            self.assertEqual(kicked_pkt["type"], "STATUS")
+            self.assertEqual(kicked_pkt["payload"]["code"], "KICKED")
+            self.assertEqual(kicked_pkt["payload"]["text"], "spamming")
+            _assert_socket_closed(self, sock_ayse, buf_ayse)
+
+            for s, b in ((sock_ali, buf_ali), (sock_admin2, buf_admin2), (sock_veli, buf_veli)):
+                leave_pkt = _recv_packet(s, b)
+                self.assertEqual(leave_pkt["payload"]["code"], "LEAVE")
+                self.assertEqual(leave_pkt["payload"]["text"], "ayse")
+                ulist_pkt = _recv_packet(s, b)
+                self.assertEqual(ulist_pkt["payload"]["code"], "USER_LIST")
+                self.assertNotIn("ayse", ulist_pkt["payload"]["users"])
+                self.assertEqual(set(ulist_pkt["payload"]["users"]), {"ali", "admin2", "veli"})
+
+            with srv.clients_lock:
+                self.assertNotIn("ayse", srv.sessions)
+
+            # Ensure worker cleanup did not emit a duplicate LEAVE.
+            with self.assertRaises(socket.timeout):
+                _recv_packet(sock_ali, buf_ali, timeout=0.2)
+        finally:
+            for s in (sock_ali, sock_admin2, sock_ayse, sock_veli, sock_offline):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            srv.stop()
+            thread.join(timeout=3.0)
+
+    def test_set_role_authorized_unauthorized_and_live_enforcement(self):
+        """SET_ROLE checks permission, updates DB, notifies online targets, and takes effect immediately."""
+        srv, thread, port = self._start_server(test_mode=True, admin_user="ali")
+        sock_ali = None
+        sock_ayse = None
+        sock_offline = None
+        sock_offline2 = None
+        try:
+            sock_ali, buf_ali, _, _ = self._login_client(port, "ali", mode="register")
+            sock_ayse, buf_ayse, _, _ = self._login_client(port, "ayse", mode="register")
+            self._drain_join_and_user_list(sock_ali, buf_ali, 1)
+
+            sock_offline, buf_offline, _, _ = self._login_client(port, "offline_usr", mode="register")
+            self._drain_join_and_user_list(sock_ali, buf_ali, 1)
+            self._drain_join_and_user_list(sock_ayse, buf_ayse, 1)
+            _send_json(sock_offline, make_packet("LOGOUT"))
+            _assert_socket_closed(self, sock_offline, buf_offline)
+            sock_offline.close()
+            sock_offline = None
+            for s, b in ((sock_ali, buf_ali), (sock_ayse, buf_ayse)):
+                self.assertEqual(_recv_packet(s, b)["payload"]["code"], "LEAVE")
+                self.assertEqual(_recv_packet(s, b)["payload"]["code"], "USER_LIST")
+
+            # Unauthorized sender gets FORBIDDEN and role does not change.
+            _send_json(sock_ayse, make_packet("SET_ROLE", receiver="ali", payload="viewer"))
+            self.assertEqual(_recv_packet(sock_ayse, buf_ayse)["payload"]["code"], FORBIDDEN)
+            self.assertEqual(srv.db.get_role("ali"), "admin")
+
+            # Unknown receiver -> UNKNOWN_USER.
+            _send_json(sock_ali, make_packet("SET_ROLE", receiver="hayalet", payload="viewer"))
+            self.assertEqual(_recv_packet(sock_ali, buf_ali)["payload"]["code"], "UNKNOWN_USER")
+
+            # Admin demotes online user ayse -> viewer; ayse receives ROLE_CHANGED and is immediately blocked.
+            _send_json(sock_ali, make_packet("SET_ROLE", receiver="ayse", payload="viewer"))
+            changed_pkt = _recv_packet(sock_ayse, buf_ayse)
+            self.assertEqual(changed_pkt["type"], "STATUS")
+            self.assertEqual(changed_pkt["payload"]["code"], ROLE_CHANGED)
+            self.assertEqual(changed_pkt["payload"]["text"], "viewer")
+            self.assertEqual(srv.db.get_role("ayse"), "viewer")
+
+            _send_json(
+                sock_ayse,
+                make_packet("MSG_BROADCAST", payload="Should fail", msg_id=new_msg_id()),
+            )
+            self.assertEqual(_recv_packet(sock_ayse, buf_ayse)["payload"]["code"], FORBIDDEN)
+
+            # Admin restores ayse -> user; ayse receives ROLE_CHANGED and can immediately chat.
+            _send_json(sock_ali, make_packet("SET_ROLE", receiver="ayse", payload="user"))
+            restored_pkt = _recv_packet(sock_ayse, buf_ayse)
+            self.assertEqual(restored_pkt["payload"]["code"], ROLE_CHANGED)
+            self.assertEqual(restored_pkt["payload"]["text"], "user")
+            self.assertEqual(srv.db.get_role("ayse"), "user")
+
+            msg_id = new_msg_id()
+            _send_json(sock_ayse, make_packet("MSG_BROADCAST", payload="Now allowed", msg_id=msg_id))
+            ack_pkt = _recv_packet(sock_ayse, buf_ayse)
+            self.assertEqual(ack_pkt["type"], "ACK")
+            self.assertEqual(ack_pkt["msg_id"], msg_id)
+            delivered = _recv_packet(sock_ali, buf_ali)
+            self.assertEqual(delivered["type"], "MSG_BROADCAST")
+            self.assertEqual(delivered["payload"], "Now allowed")
+
+            # Offline user role change persists and appears in LOGIN_OK when they log in.
+            _send_json(sock_ali, make_packet("SET_ROLE", receiver="offline_usr", payload="admin"))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and srv.db.get_role("offline_usr") != "admin":
+                time.sleep(0.02)
+            self.assertEqual(srv.db.get_role("offline_usr"), "admin")
+
+            sock_offline2, _, offline_login, _ = self._login_client(port, "offline_usr", mode="login")
+            self.assertEqual(offline_login["payload"]["text"], "admin")
+        finally:
+            for s in (sock_ali, sock_ayse, sock_offline, sock_offline2):
                 if s is not None:
                     try:
                         s.close()

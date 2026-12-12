@@ -4,7 +4,7 @@ Owner: Group 4 (Elif Dalmış & Zeynep Erva Depeler)
 Contract: PROTOKOL.md sections 3-4, GOREVLER.md tasks 4A-4D, Phase 1 report section 3.2.1.
 
 Usage:
-    python server.py --host 0.0.0.0 --port 5000 --db chat.db [--tls --cert cert.pem --key key.pem] [--test-mode]
+    python server.py --host 0.0.0.0 --port 5000 --db chat.db [--admin USERNAME] [--tls --cert cert.pem --key key.pem] [--test-mode]
 """
 
 import argparse
@@ -18,6 +18,8 @@ import time
 from database import Database
 from protocol import (
     DEFAULT_PORT,
+    DEFAULT_ROLE,
+    FORBIDDEN,
     HISTORY_LIMIT,
     IDLE_TIMEOUT_SEC,
     LOGIN_TIMEOUT_SEC,
@@ -26,6 +28,8 @@ from protocol import (
     MAX_TEXT_CHARS,
     PING_INTERVAL_SEC,
     RECV_BUFSIZE,
+    ROLE_CHANGED,
+    ROLES,
     SERVER_NAME,
     ProtocolError,
     history_packets,
@@ -37,6 +41,7 @@ from reliability import DuplicateFilter, Heartbeat, PacketBuffer, send_packet
 from security import (
     RateLimiter,
     check_login,
+    check_permission,
     create_server_ssl_context,
     hash_password,
     sanitize_text,
@@ -117,6 +122,7 @@ class ChatServer:
         tls=False,
         cert=None,
         key=None,
+        admin_user=None,
     ):
         """Initialize server configuration, shared session state, and message queue."""
         self.host = host
@@ -124,6 +130,7 @@ class ChatServer:
         self.bound_port = port
         self.db = db
         self.test_mode = test_mode
+        self.admin_user = admin_user
 
         if ssl_context is not None:
             self.ssl_ctx = ssl_context
@@ -151,6 +158,19 @@ class ChatServer:
         self._dispatcher_thread = None
         self._worker_threads = set()
         self._threads_lock = threading.Lock()
+        self._promote_startup_admin()
+
+    def _promote_startup_admin(self):
+        """Promote the configured --admin user if they already exist in the database."""
+        if not self.admin_user or self.db is None:
+            return
+        if self.db.set_role(self.admin_user, "admin"):
+            log.info("Promoted user=%s to admin on startup", self.admin_user)
+        else:
+            log.info(
+                "Admin target user=%s not registered yet; will promote upon registration",
+                self.admin_user,
+            )
 
     def start_listening(self):
         """Bind and listen on the TCP socket, exposing bound_port (useful for port=0 tests)."""
@@ -347,9 +367,14 @@ class ChatServer:
                 old_session.alive = False
                 self._close_socket(old_session.sock)
 
+            role = (
+                (self.db.get_role(username) or DEFAULT_ROLE)
+                if self.db is not None
+                else DEFAULT_ROLE
+            )
             if not self.safe_send(
                 session,
-                status_packet("LOGIN_OK", "Login successful", users=online_users),
+                status_packet("LOGIN_OK", role, users=online_users),
             ):
                 return None
 
@@ -457,6 +482,9 @@ class ChatServer:
                     session, status_packet("USER_EXISTS", "Username is already taken")
                 )
                 return True
+            if self.admin_user and username == self.admin_user:
+                self.db.set_role(username, "admin")
+                log.info("Promoted newly registered user=%s to admin", username)
         elif mode == "login":
             result = check_login(self.db, username, password)
             if result == "LOCKED":
@@ -484,10 +512,15 @@ class ChatServer:
         self.broadcast(status_packet("USER_LIST", users=online_users), exclude=username)
         return True
 
-    def handle_chat_packet(self, session, pkt):
-        """Rate-limit, sanitize, validate receiver, overwrite metadata, and enqueue chat packet."""
+    def handle_chat_packet(self, session, pkt, sender_role=None):
+        """Check permission, rate-limit, sanitize, validate receiver, and enqueue chat packet."""
         if session.username is None:
             self.safe_send(session, status_packet("NOT_AUTH", "Not authenticated"))
+            return True
+
+        role = sender_role if sender_role is not None else self.db.get_role(session.username)
+        if not check_permission(role, pkt.get("type")):
+            self.safe_send(session, status_packet(FORBIDDEN, "Permission denied"))
             return True
 
         if not self.test_mode and not session.rate_limiter.allow():
@@ -538,6 +571,86 @@ class ChatServer:
         log.debug("Serving HISTORY request for user=%s", session.username)
         return self._send_history(session)
 
+    def handle_kick_packet(self, session, pkt, sender_role=None):
+        """Verify admin permission/target rules and kick an online non-admin user."""
+        if session.username is None:
+            self.safe_send(session, status_packet("NOT_AUTH", "Not authenticated"))
+            return True
+
+        role = sender_role if sender_role is not None else self.db.get_role(session.username)
+        if not check_permission(role, "KICK"):
+            self.safe_send(session, status_packet(FORBIDDEN, "Permission denied"))
+            return True
+
+        receiver = pkt.get("receiver", "")
+        if receiver == session.username:
+            self.safe_send(session, status_packet(FORBIDDEN, "Cannot kick yourself"))
+            return True
+
+        target_role = self.db.get_role(receiver)
+        if target_role is None:
+            self.safe_send(session, status_packet("UNKNOWN_USER", f"Unknown user: {receiver}"))
+            return True
+        if target_role == "admin":
+            self.safe_send(session, status_packet(FORBIDDEN, "Cannot kick an admin"))
+            return True
+
+        reason = sanitize_text(pkt.get("payload", ""))
+        kick_text = reason or "Kicked by admin"
+
+        with self.clients_lock:
+            target_session = self.sessions.pop(receiver, None)
+            online_users = list(self.sessions.keys())
+
+        if target_session is not None:
+            log.info(
+                "Admin user=%s kicked target=%s reason=%r",
+                session.username,
+                receiver,
+                kick_text,
+            )
+            self.safe_send(target_session, status_packet("KICKED", kick_text))
+            target_session.alive = False
+            self._close_socket(target_session.sock)
+            self.broadcast(status_packet("LEAVE", receiver), exclude=receiver)
+            self.broadcast(status_packet("USER_LIST", users=online_users), exclude=receiver)
+
+        return True
+
+    def handle_set_role_packet(self, session, pkt, sender_role=None):
+        """Verify admin permission, update target role in DB, and notify online target."""
+        if session.username is None:
+            self.safe_send(session, status_packet("NOT_AUTH", "Not authenticated"))
+            return True
+
+        role = sender_role if sender_role is not None else self.db.get_role(session.username)
+        if not check_permission(role, "SET_ROLE"):
+            self.safe_send(session, status_packet(FORBIDDEN, "Permission denied"))
+            return True
+
+        receiver = pkt.get("receiver", "")
+        new_role = pkt.get("payload", "")
+        if new_role not in ROLES:
+            self.safe_send(session, status_packet("BAD_PACKET", f"Invalid role: {new_role}"))
+            return True
+
+        if not self.db.set_role(receiver, new_role):
+            self.safe_send(session, status_packet("UNKNOWN_USER", f"Unknown user: {receiver}"))
+            return True
+
+        log.info(
+            "Admin user=%s changed role of user=%s to %s",
+            session.username,
+            receiver,
+            new_role,
+        )
+        with self.clients_lock:
+            target_session = self.sessions.get(receiver)
+        if target_session is not None:
+            self.safe_send(target_session, status_packet(ROLE_CHANGED, new_role))
+
+        return True
+
     def handle_packet(self, session, pkt):
         """Validate and dispatch one decoded packet from a client worker thread.
 
@@ -551,6 +664,20 @@ class ChatServer:
         pkt_type = pkt.get("type")
         if pkt_type == "LOGIN":
             return self._handle_login(session, pkt)
+
+        sender_role = None
+        if session.username is not None:
+            sender_role = self.db.get_role(session.username)
+            if not check_permission(sender_role, pkt_type):
+                log.warning(
+                    "Permission denied for user=%s role=%s action=%s",
+                    session.username,
+                    sender_role,
+                    pkt_type,
+                )
+                self.safe_send(session, status_packet(FORBIDDEN, "Permission denied"))
+                return True
+
         if pkt_type == "PING":
             self.safe_send(session, make_packet("PONG", sender=SERVER_NAME))
             return True
@@ -558,9 +685,13 @@ class ChatServer:
             log.info("User logged out: user=%s addr=%s", session.username, session.addr)
             return False
         if pkt_type in ("MSG_BROADCAST", "MSG_PRIVATE"):
-            return self.handle_chat_packet(session, pkt)
+            return self.handle_chat_packet(session, pkt, sender_role=sender_role)
         if pkt_type == "HISTORY":
             return self.handle_history_request(session)
+        if pkt_type == "KICK":
+            return self.handle_kick_packet(session, pkt, sender_role=sender_role)
+        if pkt_type == "SET_ROLE":
+            return self.handle_set_role_packet(session, pkt, sender_role=sender_role)
 
         self.safe_send(session, status_packet("BAD_PACKET", "Unsupported packet type"))
         return True
@@ -722,14 +853,19 @@ def build_arg_parser():
         action="store_true",
         help="Disable per-IP and rate limits (stress tests only)",
     )
+    parser.add_argument(
+        "--admin",
+        default=None,
+        help="Username to promote to admin on startup or upon registration",
+    )
     parser.add_argument("--log-level", default="INFO", help="Logging verbosity level")
     return parser
 
 
-def main():
+def main(argv=None):
     """Parse CLI arguments, initialize database/TLS/logging, and run the server."""
     parser = build_arg_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.tls and (not args.cert or not args.key):
         parser.error("--tls requires both --cert and --key")
@@ -747,6 +883,7 @@ def main():
         tls=args.tls,
         cert=args.cert,
         key=args.key,
+        admin_user=args.admin,
     )
 
     try:
