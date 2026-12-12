@@ -14,7 +14,7 @@ import unicodedata
 
 from protocol import (
     CLIENT_TYPES, LOCKOUT_SEC, MAX_FAILED_LOGINS, MAX_TEXT_CHARS,
-    PASSWORD_MAX, PASSWORD_MIN, PBKDF2_ITERATIONS, RATE_LIMIT_PER_SEC,
+    PASSWORD_MAX, PASSWORD_MIN, PBKDF2_ITERATIONS, RATE_LIMIT_PER_SEC, ROLES,
     SALT_BYTES, SERVER_NAME, USERNAME_PATTERN, PACKET_FIELDS, new_msg_id,
 )
 
@@ -27,6 +27,15 @@ _STRIPPED_CATEGORIES = ("Cc", "Cf")
 _PRE_LOGIN_TYPES = {"LOGIN", "PING"}
 _CHAT_TYPES = {"MSG_BROADCAST", "MSG_PRIVATE"}
 _LOGIN_MODES = {"login", "register"}
+_ADMIN_TYPES = {"KICK", "SET_ROLE"}
+
+# Which client packet types each role may send. Higher roles keep the lower ones.
+_USER_ACTIONS = frozenset({"MSG_BROADCAST", "MSG_PRIVATE", "HISTORY", "PING", "LOGOUT"})
+_PERMISSIONS = {
+    "user": _USER_ACTIONS,
+    "moderator": _USER_ACTIONS | {"KICK"},
+    "admin": _USER_ACTIONS | {"KICK", "SET_ROLE"},
+}
 
 
 def hash_password(password, salt=None):
@@ -102,6 +111,8 @@ def validate_packet(pkt, authenticated):
     """Return (ok, status_code) for a packet received by the server.
 
     status_code is "" when the packet is valid, otherwise "BAD_PACKET" or "NOT_AUTH".
+    Only the packet shape is checked here; whether the sender's role may send
+    KICK or SET_ROLE is decided by check_permission().
     """
     if not isinstance(pkt, dict) or any(field not in pkt for field in PACKET_FIELDS):
         return False, "BAD_PACKET"
@@ -137,7 +148,27 @@ def validate_packet(pkt, authenticated):
         if ptype == "MSG_PRIVATE" and not pkt["receiver"]:
             return False, "BAD_PACKET"
 
+    if ptype in _ADMIN_TYPES:
+        target = pkt["receiver"]
+        if not target or target.upper() == SERVER_NAME:
+            return False, "BAD_PACKET"
+        if ptype == "SET_ROLE" and payload not in ROLES:
+            return False, "BAD_PACKET"
+        if ptype == "KICK" and len(sanitize_text(payload)) > MAX_TEXT_CHARS:
+            return False, "BAD_PACKET"
+
     return True, ""
+
+
+def check_permission(role, action):
+    """Return True if a user with `role` may send a packet of type `action`.
+
+    Unknown roles or actions are refused. LOGIN is not listed because it is
+    sent before the role is known.
+    """
+    if not isinstance(role, str) or not isinstance(action, str):
+        return False
+    return action in _PERMISSIONS.get(role, ())
 
 
 class RateLimiter:

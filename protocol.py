@@ -40,10 +40,19 @@ USERNAME_PATTERN = r"^[A-Za-z0-9_]{3,20}$"
 PASSWORD_MIN, PASSWORD_MAX = 6, 128
 
 # --- Packet types ---------------------------------------------------------
-CLIENT_TYPES = {"LOGIN", "MSG_BROADCAST", "MSG_PRIVATE", "HISTORY", "PING", "LOGOUT"}
+CLIENT_TYPES = {"LOGIN", "MSG_BROADCAST", "MSG_PRIVATE", "HISTORY", "PING", "LOGOUT",
+                "KICK", "SET_ROLE"}
 SERVER_TYPES = {"STATUS", "ACK", "PONG", "HISTORY", "MSG_BROADCAST", "MSG_PRIVATE"}
 PACKET_FIELDS = ("type", "sender", "receiver", "timestamp", "payload", "msg_id")
 SERVER_NAME = "SERVER"
+
+# --- Roles ----------------------------------------------------------------
+# KICK:     receiver = user to remove, payload = reason ("" allowed)
+# SET_ROLE: receiver = user to change, payload = new role (one of ROLES)
+ROLES = ("user", "moderator", "admin")
+DEFAULT_ROLE = "user"
+FORBIDDEN = "FORBIDDEN"          # STATUS code: sender's role may not do this
+ROLE_CHANGED = "ROLE_CHANGED"    # STATUS code: a user's role was changed
 
 
 class ProtocolError(Exception):
