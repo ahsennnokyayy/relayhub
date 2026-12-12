@@ -11,8 +11,8 @@ import threading
 import time
 
 from protocol import (
-    LOGIN_TIMEOUT_SEC, RECV_BUFSIZE, ProtocolError, encode_packet, make_packet,
-    new_msg_id,
+    DEFAULT_ROLE, LOGIN_TIMEOUT_SEC, RECV_BUFSIZE, ROLE_CHANGED, ROLES,
+    ProtocolError, encode_packet, make_packet, new_msg_id,
 )
 from reliability import Heartbeat, PacketBuffer, PendingTracker, backoff_delay, send_packet
 from security import create_client_ssl_context
@@ -35,6 +35,7 @@ class ClientConnection:
         self.rtt_log = []  # (msg_id, packet_bytes, rtt_ms) for performance tests
         self.retried_ids = set()  # msg_ids that were resent (their RTT is not logged)
         self.username = username
+        self.role = DEFAULT_ROLE  # updated from LOGIN_OK / ROLE_CHANGED
         self._host = host
         self._port = port
         self._password = password
@@ -77,6 +78,19 @@ class ClientConnection:
     def request_history(self):
         """Ask the server for the recent history again."""
         self._send(make_packet("HISTORY"))
+
+    def kick(self, username):
+        """Ask the server to remove `username` (admin only; the server checks the role)."""
+        self._send(make_packet("KICK", receiver=username))
+
+    def set_role(self, username, role):
+        """Ask the server to change the role of `username` (admin only).
+
+        Raises ValueError if `role` is not one of protocol.ROLES.
+        """
+        if role not in ROLES:
+            raise ValueError(f"unknown role {role!r}, expected one of {ROLES}")
+        self._send(make_packet("SET_ROLE", receiver=username, payload=role))
 
     def logout(self):
         """Send LOGOUT and stop without reconnecting."""
@@ -257,6 +271,8 @@ class ClientConnection:
                 self._emit("join", text)
             elif code == "LEAVE":
                 self._emit("leave", text)
+            elif code == ROLE_CHANGED and text in ROLES:
+                self._update_role(text)
             else:
                 self._emit("status", code, text)
         elif ptype == "ACK":
@@ -273,12 +289,20 @@ class ClientConnection:
             self._emit("reconnected")
         else:
             self._emit("login_ok", payload.get("users", []))
+        # LOGIN_OK carries the role in `text` (PROTOKOL.md 3.4); fall back to the default.
+        text = payload.get("text", "")
+        self._update_role(text if text in ROLES else DEFAULT_ROLE)
         self._ever_logged_in = True
         self._session_logged_in = True
         for pkt in self._pending.all_pending():
             self.retried_ids.add(pkt["msg_id"])
             self._send(pkt)
         return "logged_in"
+
+    def _update_role(self, role):
+        """Remember the role and tell the GUI."""
+        self.role = role
+        self._emit("role", role)
 
     def _on_ack(self, msg_id):
         """Handle an ACK: stop tracking the message and record its RTT."""
