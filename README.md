@@ -2,46 +2,227 @@
 
 Real-time LAN chat application: multithreaded Python TCP server, Tkinter GUI client, SQLite storage.
 
-> **Status:** Phase 2 in progress. This README is completed by Group 5 (see GOREVLER.md task 5C).
-
 ## Documents
-- [PROTOKOL.md](PROTOKOL.md) — packet format, status codes, module interfaces (the team contract)
-- [GOREVLER.md](GOREVLER.md) — tasks, groups, timeline
-- [GITHUB_REHBERI.md](GITHUB_REHBERI.md) — how to clone, branch, commit and open a pull request
 
-## Quick start (will work once all modules are implemented)
-**Easiest (Windows):** download the repo (**Code → Download ZIP**), unzip, then double-click:
+* [PROTOKOL.md](PROTOKOL.md) — packet format, status codes, module interfaces (the team contract)
 
-| File | What it does |
-|---|---|
-| `demo_baslat.bat` | Server + 3 chat windows on one PC (for the demo) |
-| `sunucuyu_baslat.bat` | Start the server |
-| `istemciyi_baslat.bat` | Open a chat window |
-| `testleri_calistir.bat` | Run all unit tests |
+* [GOREVLER.md](GOREVLER.md) — tasks, groups, timeline
 
-Requires Python 3.11+ ("Add Python to PATH" ticked during install). No Python? Use the `.exe` files under **Releases** (from 15 December).
+* [GITHUB_REHBERI.md](GITHUB_REHBERI.md) — how to clone, branch, commit and open a pull request
 
-**Command line:**
+## 1. Requirements & installation
+
+1. Install **Python 3.11 or newer** from [python.org](https://www.python.org/downloads/). During setup, tick
+   **"Add Python to PATH"** — this lets the `.bat` launchers below find Python automatically.
+
+2. Clone the repository (or use **Code → Download ZIP** on GitHub and unzip it):
+
+   ```
+   git clone https://github.com/ahsennnokyayy/relayhub.git
+   cd relayhub
+   
+   ```
+
+3. Install the optional dependency used only by Group 1's result charts (`tools/plot_results.py`).
+   The server and the client themselves use only the Python standard library, so this step can be
+   skipped if you only want to chat:
+
+   ```
+   pip install -r requirements.txt
+   
+   ```
+
+## 2. Quick start (Windows `.bat` launchers)
+
+The easiest way to try RelayHub on Windows is to double-click one of these files:
+
+| File | What it does | 
+| ----- | ----- | 
+| `demo_baslat.bat` | Starts the server and 3 chat windows (`ali`, `ayse`, `mehmet`) on one PC — ideal for a quick demo | 
+| `sunucuyu_baslat.bat` | Starts the server only | 
+| `istemciyi_baslat.bat` | Opens one chat window (you choose the username and server IP) | 
+| `testleri_calistir.bat` | Runs the full unit test suite | 
+
+No Python installed? From **Releases** (available from **15 December**, tag `v1.0`), download
+`RelayHub.exe` (client) and `RelayHub-Server.exe` (server) and double-click them directly — no
+installation needed.
+
+> **Windows SmartScreen note:** because these `.exe` files are not code-signed, Windows may show
+> *"Windows protected your PC"* the first time you run them. Click **More info**, then
+> **Run anyway**. This is expected for a student project and is safe for files you built yourself
+> or downloaded from this repository's own Releases page.
+
+### Command line (all platforms)
+
 ```
 python server.py --port 5000
 python client.py --host 127.0.0.1 --user ayse
 python -m unittest discover tests -v
+
 ```
 
-## TLS (optional)
-Create a self-signed certificate once on the server PC. OpenSSL comes with Git for Windows (`C:\Program Files\Git\usr\bin\openssl.exe`):
-```
-openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 365 -subj "/CN=RelayHub"
-```
-Start the server with `python server.py --tls --cert cert.pem --key key.pem`. Copy only `cert.pem` to the clients and select it as the CA file when "TLS" is ticked in the login window. `key.pem` never leaves the server, and `.pem` files are not committed.
+`client.py` accepts `--host`, `--port` and `--user` to pre-fill the login form; the password is
+always typed into the window itself and is never passed on the command line.
 
-The client checks the certificate but not the host name, because LAN users connect by IP address.
+## 3. Starting the server
 
-## Modules
-| File | Owner |
-|---|---|
-| protocol.py, security.py | Group 2 |
-| database.py, tools/stress_test.py, tools/plot_results.py | Group 1 |
-| reliability.py, client_net.py | Group 3 |
-| server.py | Group 4 |
-| client.py, README.md | Group 5 |
+Run the server on the PC that will host the chat:
+
+```
+python server.py --port 5000
+
+```
+
+or double-click `sunucuyu_baslat.bat`. The server prints the LAN IP address other computers should
+connect to, and keeps running until you press **Ctrl+C**.
+
+### Opening the port in Windows Defender Firewall
+
+On the server's PC, other computers on the same network can only reach it once an inbound rule
+allows TCP port 5000 **and** the active network profile is set to **Private**:
+
+1. **Set the network profile to Private:** Windows usually marks newly joined Wi-Fi networks and
+   mobile hotspots as **Public**, which blocks incoming connections when the rule only allows
+   Private networks. Open **Settings → Network & internet → Wi-Fi** (click your active network)
+   and set **Network profile type** to **Private**.
+
+2. Open **Windows Defender Firewall with Advanced Security** (search for it in the Start menu).
+
+3. Click **Inbound Rules → New Rule...**
+
+4. Choose **Port**, then **Next**.
+
+5. Choose **TCP** and type **5000** under "Specific local ports", then **Next**.
+
+6. Choose **Allow the connection**, then **Next**.
+
+7. Tick **Private** only (untick **Domain** and **Public** for safety on campus/shared networks),
+   then **Next**.
+
+8. Name the rule (e.g. "RelayHub 5000") and click **Finish**.
+
+*(Insert a screenshot of the finished rule here for the report — see section 8.)*
+
+## 4. Starting the client & connecting over the LAN
+
+On each computer that will join the chat:
+
+```
+python client.py
+
+```
+
+or double-click `istemciyi_baslat.bat`. In the login window, enter:
+
+* **Server IP** — the LAN IP address printed by the server (e.g. `192.168.1.20`), not `127.0.0.1`,
+  unless the client runs on the same PC as the server.
+
+* **Port** — `5000` by default.
+
+* **Username** and **Password**, then click **Register** the first time, **Login** afterwards.
+
+All computers must be on the **same local network** (same Wi-Fi network or the same mobile
+hotspot) for this to work.
+
+## 5. TLS (optional)
+
+RelayHub can encrypt traffic with TLS 1.3. This is optional and is only needed if you want
+encrypted LAN traffic for the demo or the report.
+
+1. On the **server PC only**, create a self-signed certificate once. OpenSSL ships with
+   **Git for Windows** at `C:\Program Files\Git\usr\bin\openssl.exe`:
+
+   ```
+   openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 365 -subj "/CN=RelayHub"
+   
+   ```
+
+2. Start the server with TLS enabled:
+
+   ```
+   python server.py --tls --cert cert.pem --key key.pem
+   
+   ```
+
+3. Copy **only `cert.pem`** to each client PC (for example by USB stick or a shared drive).
+   `key.pem` must **never leave the server** — it is the server's private key.
+
+4. In the client's login window, tick **"Use TLS (TLS 1.3)"** and select the copied `cert.pem` as
+   the CA certificate file.
+
+The client checks the server's certificate but not its host name, because LAN clients connect by
+IP address rather than by a DNS name. `.pem` files are never committed to this public repository
+(see `.gitignore`).
+
+## 6. Running the unit tests
+
+```
+python -m unittest discover tests -v
+
+```
+
+or double-click `testleri_calistir.bat`. All tests should finish with `OK` and no skips. The
+Group 5 tests for `client.py` live in `tests/test_client_logic.py` and run headlessly — they test
+the chat logic (`ChatState`, message formatting, delivery status, history de-duplication) without
+ever opening a Tkinter window, so they also run on a server or CI machine with no display.
+
+## 7. Troubleshooting
+
+* **"Cannot connect" / `CONNECT_FAILED`:**
+
+  * Check that the server is running and printed a "listening" message.
+
+  * Check that the server's Wi-Fi/hotspot profile is set to **Private** and the Windows Defender
+    Firewall inbound rule for TCP 5000 (section 3) is enabled.
+
+  * Make sure every computer is on the **same subnet**. If campus Wi-Fi blocks peer-to-peer
+    traffic between devices (common on university networks), use a phone's mobile hotspot instead
+    and connect all laptops to it.
+
+  * Double-check the server IP you typed — use the IP the server itself printed, not `127.0.0.1`,
+    unless the client is on the same PC as the server.
+
+* **Account temporarily locked (`LOCKED`):** too many wrong passwords in a row lock the account for
+  **60 seconds**. Wait, then try again with the correct password.
+
+* **"Your account was logged in from another location" (`KICKED`):** this appears when the same
+  username logs in a second time (for example from another PC). Only the newest login stays
+  connected; log in again if this was not intentional.
+
+* **Messages show `✗ Not delivered`:** the connection to the server was lost before the message
+  could be acknowledged. Wait for the status bar to show "Connected" again (it auto-reconnects),
+  then resend the message if needed.
+
+## 8. Screenshots
+
+The following screenshots are kept in this `README.md` and reused in the Phase 2 report
+(captured during LAN Test Day, see `GOREVLER.md`):
+
+* Login window
+
+* General chat with 3 connected users
+
+* A private chat
+
+* The `⏳` / `✓` / `✗ Not delivered` delivery icons
+
+* The status bar while reconnecting
+
+* A login/validation error message
+
+* Turkish characters and an emoji rendered correctly in a message
+
+* The Windows Defender Firewall inbound rule from section 3
+
+*(Screenshots are stored in the shared Google Drive folder `LAN-Test-Sonuclari` and are inserted
+here before the final report delivery.)*
+
+## 9. Module ownership
+
+| File | Owner | 
+| ----- | ----- | 
+| protocol.py, security.py | Group 2 | 
+| database.py, tools/stress_test.py, tools/plot_results.py | Group 1 | 
+| reliability.py, client_net.py | Group 3 | 
+| server.py | Group 4 | 
+| client.py, README.md | Group 5 | 
