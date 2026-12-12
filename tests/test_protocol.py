@@ -9,8 +9,8 @@ import re
 import unittest
 
 from protocol import (
-    HISTORY_LIMIT, MAX_LINE_BYTES, MAX_TEXT_CHARS, MSG_ID_LEN, PACKET_FIELDS, SERVER_NAME,
-    ProtocolError, decode_line, encode_packet, history_packets, make_packet, new_msg_id,
+    CLIENT_TYPES, DEFAULT_ROLE, FORBIDDEN, HISTORY_LIMIT, MAX_LINE_BYTES, MAX_TEXT_CHARS,
+    MSG_ID_LEN, PACKET_FIELDS, ROLE_CHANGED, ROLES, SERVER_NAME, ProtocolError, decode_line, encode_packet, history_packets, make_packet, new_msg_id,
     now_hhmmss, status_packet,
 )
 
@@ -140,6 +140,21 @@ class TestHistoryPackets(unittest.TestCase):
     def test_msg_id_len(self):
         """MSG_ID_LEN matches new_msg_id()."""
         self.assertEqual(len(new_msg_id()), MSG_ID_LEN)
+
+
+
+class TestRoleConstants(unittest.TestCase):
+
+    def test_role_packets_and_codes(self):
+        """KICK and SET_ROLE are client types; FORBIDDEN/ROLE_CHANGED work as STATUS codes."""
+        self.assertIn("KICK", CLIENT_TYPES)
+        self.assertIn("SET_ROLE", CLIENT_TYPES)
+        self.assertIn(DEFAULT_ROLE, ROLES)
+        for code in (FORBIDDEN, ROLE_CHANGED):
+            with self.subTest(code=code):
+                pkt = decode_line(encode_packet(status_packet(code, "veli")).rstrip(b"\n"))
+                self.assertEqual(pkt["payload"]["code"], code)
+                self.assertEqual(pkt["sender"], SERVER_NAME)
 
 
 if __name__ == "__main__":

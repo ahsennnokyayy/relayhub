@@ -14,11 +14,12 @@ import threading
 import unittest
 
 from protocol import (
-    LOCKOUT_SEC, MAX_FAILED_LOGINS, MAX_TEXT_CHARS, PASSWORD_MAX, PASSWORD_MIN,
-    RATE_LIMIT_PER_SEC, SALT_BYTES, make_packet, new_msg_id,
+    DEFAULT_ROLE, LOCKOUT_SEC, MAX_FAILED_LOGINS, MAX_TEXT_CHARS, PASSWORD_MAX, PASSWORD_MIN,
+    RATE_LIMIT_PER_SEC, ROLES, SALT_BYTES, make_packet, new_msg_id,
 )
 from security import (
-    RateLimiter, check_login, create_client_ssl_context, create_server_ssl_context,
+    RateLimiter, check_login, check_permission, create_client_ssl_context,
+    create_server_ssl_context,
     hash_password, sanitize_text, validate_packet, validate_password, validate_username,
     verify_password,
 )
@@ -256,6 +257,82 @@ class TestRateLimiter(unittest.TestCase):
         allowed = sum(limiter.allow(10.0 + i / 50) for i in range(50))
         self.assertLessEqual(allowed, RATE_LIMIT_PER_SEC * 2)
         self.assertLess(allowed, 50)
+
+
+class TestRoles(unittest.TestCase):
+
+    def kick(self, target="veli", reason=""):
+        """Return a KICK packet."""
+        return make_packet("KICK", receiver=target, payload=reason)
+
+    def set_role(self, target="veli", role="viewer"):
+        """Return a SET_ROLE packet."""
+        return make_packet("SET_ROLE", receiver=target, payload=role)
+
+    def test_permissions(self):
+        """viewer only reads, user also chats, admin can also KICK and SET_ROLE."""
+        self.assertIn(DEFAULT_ROLE, ROLES)
+        for role in ROLES:
+            for action in ("HISTORY", "PING", "LOGOUT"):
+                with self.subTest(role=role, action=action):
+                    self.assertTrue(check_permission(role, action))
+        for action in ("MSG_BROADCAST", "MSG_PRIVATE"):
+            with self.subTest(action=action):
+                self.assertFalse(check_permission("viewer", action))
+                self.assertTrue(check_permission("user", action))
+                self.assertTrue(check_permission("admin", action))
+        for action in ("KICK", "SET_ROLE"):
+            with self.subTest(action=action):
+                self.assertFalse(check_permission("viewer", action))
+                self.assertFalse(check_permission("user", action))
+                self.assertTrue(check_permission("admin", action))
+
+    def test_unknown_role_or_action(self):
+        """Unknown, empty or non-string roles and unknown actions are refused."""
+        for role in ("moderator", "root", "", None, ["admin"], "Admin"):
+            with self.subTest(role=role):
+                self.assertFalse(check_permission(role, "MSG_BROADCAST"))
+        self.assertFalse(check_permission("admin", "SHUTDOWN"))
+        self.assertFalse(check_permission("admin", "LOGIN"))
+        self.assertFalse(check_permission("admin", ["KICK"]))
+
+    def test_valid_admin_packets(self):
+        """KICK with or without a reason and SET_ROLE to every role are accepted."""
+        self.assertEqual(validate_packet(self.kick(), True), (True, ""))
+        self.assertEqual(validate_packet(self.kick(reason="spam"), True), (True, ""))
+        for role in ROLES:
+            with self.subTest(role=role):
+                self.assertEqual(validate_packet(self.set_role(role=role), True), (True, ""))
+
+    def test_bad_admin_packets(self):
+        """Invalid target name (validate_username), unknown role and long reason are rejected."""
+        cases = [
+            self.kick(target=""),
+            self.kick(target="server"),
+            self.kick(target="SERVER "),
+            self.kick(target="   "),
+            self.kick(target="ab"),
+            self.kick(target="a" * 500),
+            self.kick(target="ayşe"),
+            self.set_role(target="SERVER"),
+            self.set_role(target="ab"),
+            self.kick(reason="a" * (MAX_TEXT_CHARS + 1)),
+            make_packet("KICK", receiver="veli", payload={"reason": "x"}),
+            self.set_role(target=""),
+            self.set_role(role="root"),
+            self.set_role(role="moderator"),
+            self.set_role(role=""),
+            make_packet("SET_ROLE", receiver="veli", payload=["admin"]),
+            self.set_role(target="\ud800"),
+        ]
+        for pkt in cases:
+            with self.subTest(pkt=pkt):
+                self.assertEqual(validate_packet(pkt, True), (False, "BAD_PACKET"))
+
+    def test_admin_packets_need_login(self):
+        """KICK and SET_ROLE before login get NOT_AUTH."""
+        self.assertEqual(validate_packet(self.kick(), False), (False, "NOT_AUTH"))
+        self.assertEqual(validate_packet(self.set_role(), False), (False, "NOT_AUTH"))
 
 
 if __name__ == "__main__":
