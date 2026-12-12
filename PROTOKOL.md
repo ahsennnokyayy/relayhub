@@ -1,8 +1,10 @@
-# RelayHub — Protokol ve Modül Arayüz Sözleşmesi (v1.0)
+# RelayHub — Protokol ve Modül Arayüz Sözleşmesi (v1.1)
 
 > **Bu dosya tüm grupların ortak sözleşmesidir.** Bir paket alanının adı, bir fonksiyonun imzası veya bir sabit değeri **yalnızca lider (Ahsen) onayıyla** ve bu dosyadaki sürüm numarası artırılarak değiştirilir. Değişiklik WhatsApp grubunda duyurulur.
 >
 > Kurallar Faz 1 raporuyla birebir uyumludur (Table 3.1, 3.2, 3.3, 3.4 ve Bölüm 3.1.6, 3.1.7, 3.2.1). Raporda karara bağlanmamış noktalar aşağıda **[KARAR]** etiketiyle netleştirilmiştir.
+>
+> **v1.1 (12 Aralık 2026):** Roller (admin, user, viewer), `KICK` ve `SET_ROLE` paketleri, `FORBIDDEN` ve `ROLE_CHANGED` kodları, `MSG_ID_LEN` ve `history_packets()` eklendi.
 
 ---
 
@@ -36,7 +38,7 @@ Her pakette **6 alanın hepsi bulunur.** Kullanılmayan alan boş string `""` ol
 |---|---|---|
 | `type` | str | Paket tipi (Bölüm 3) |
 | `sender` | str | Gönderen kullanıcı adı. Sunucunun ürettiği paketlerde `"SERVER"` |
-| `receiver` | str | Özel mesajda hedef kullanıcı; diğerlerinde `""` |
+| `receiver` | str | Özel mesajda, `KICK` ve `SET_ROLE` paketlerinde hedef kullanıcı; diğerlerinde `""` |
 | `timestamp` | str | `HH:MM:SS`. **Sohbet mesajlarında sunucu bu alanı ezer** |
 | `payload` | str **veya** object | Tipine göre değişir (Bölüm 3) |
 | `msg_id` | str | `uuid.uuid4().hex` (32 karakter). Sadece `MSG_*` ve `ACK` paketlerinde dolu |
@@ -55,6 +57,8 @@ Her pakette **6 alanın hepsi bulunur.** Kullanılmayan alan boş string `""` ol
 | `HISTORY` | Yeniden bağlanınca geçmiş isteği | `""` | `""` | `""` |
 | `PING` | 15 sn'de bir | `""` | `""` | `""` |
 | `LOGOUT` | Kullanıcı çıkış yapınca | `""` | `""` veya sebep metni | `""` |
+| `KICK` | Admin bir kullanıcıyı atınca | hedef kullanıcı | `""` veya sebep metni (en fazla 1024 karakter) | `""` |
+| `SET_ROLE` | Admin bir kullanıcının rolünü değiştirince | hedef kullanıcı | Yeni rol: `"admin"`, `"user"` veya `"viewer"` | `""` |
 
 **[KARAR] Kayıt ayrı paket değil:** Faz 1 Table 3.1'de LOGIN paketi "kaydeder ve doğrular" diye tanımlı. Bu yüzden ayrı `REGISTER` tipi yok; `LOGIN` içindeki `mode` alanı belirler. Başarılı kayıt = otomatik giriş.
 
@@ -79,7 +83,7 @@ Her pakette **6 alanın hepsi bulunur.** Kullanılmayan alan boş string `""` ol
 
 | code | Anlamı | `users` dolu mu? | Bağlantı kapanır mı? |
 |---|---|---|---|
-| `LOGIN_OK` | Giriş/kayıt başarılı | Evet (çevrimiçi liste) | Hayır |
+| `LOGIN_OK` | Giriş/kayıt başarılı. `text` = kullanıcının rolü | Evet (çevrimiçi liste) | Hayır |
 | `LOGIN_FAIL` | Kullanıcı adı veya şifre yanlış (**ikisi için aynı mesaj**) | Hayır | Hayır (tekrar denenebilir) |
 | `LOCKED` | 5 hatalı deneme → 60 sn kilit | Hayır | Hayır |
 | `USER_EXISTS` | Kayıtta kullanıcı adı alınmış | Hayır | Hayır |
@@ -93,7 +97,23 @@ Her pakette **6 alanın hepsi bulunur.** Kullanılmayan alan boş string `""` ol
 | `SERVER_FULL` | 50 bağlantı dolu | Hayır | **Evet** |
 | `TOO_MANY_FROM_IP` | Aynı IP'den 5 bağlantı var | Hayır | **Evet** |
 | `LOGIN_TIMEOUT` | Bağlandıktan sonra 10 sn içinde LOGIN gelmedi | Hayır | **Evet** |
-| `KICKED` | Aynı kullanıcı başka yerden giriş yaptı | Hayır | **Evet** |
+| `KICKED` | Aynı kullanıcı başka yerden giriş yaptı veya admin kullanıcıyı attı. `text` = sebep | Hayır | **Evet** |
+| `FORBIDDEN` | Kullanıcının rolü bu işlemi yapamaz (ör. viewer mesaj gönderdi) | Hayır | Hayır |
+| `ROLE_CHANGED` | Rol değişti, rolü değişen kullanıcıya gönderilir. `text` = yeni rol | Hayır | Hayır |
+
+### 3.4 Roller ve Yetkiler
+
+| Rol | `HISTORY`, `PING`, `LOGOUT` | `MSG_BROADCAST`, `MSG_PRIVATE` | `KICK`, `SET_ROLE` |
+|---|---|---|---|
+| `viewer` | Evet | Hayır | Hayır |
+| `user` (varsayılan) | Evet | Evet | Hayır |
+| `admin` | Evet | Evet | Evet |
+
+- Yeni kayıt olan herkes `user` olur. İlk admin sunucuda `python server.py --admin ali` ile belirlenir.
+- Yetki kontrolünü **sunucu** yapar: girişten ve `validate_packet`'ten sonra `check_permission(rol, paket tipi)` çağrılır, izin yoksa `FORBIDDEN` döner. Arayüzde düğmeyi kapatmak tek başına yeterli değildir.
+- Rol veritabanından okunur. Rol değişince açık oturumda da hemen geçerli olur.
+- **[KARAR] Rol, STATUS paketinin `text` alanında gönderilir** (`LOGIN_OK` ve `ROLE_CHANGED`). `status_packet`'e yeni alan eklenmez.
+- **[KARAR] Admin kendini veya başka bir admini atamaz.** Sunucu `FORBIDDEN` döner.
 
 ---
 
@@ -122,6 +142,7 @@ MAX_LINE_BYTES = 8192
 MAX_TEXT_CHARS = 1024
 RECV_BUFSIZE = 4096
 HISTORY_LIMIT = 50
+MSG_ID_LEN = 32          # uuid4().hex uzunluğu
 
 MAX_CLIENTS = 50
 MAX_PER_IP = 5
@@ -143,8 +164,14 @@ LOCKOUT_SEC = 60
 USERNAME_PATTERN = r"^[A-Za-z0-9_]{3,20}$"   # "SERVER" yasak
 PASSWORD_MIN, PASSWORD_MAX = 6, 128
 
-CLIENT_TYPES = {"LOGIN", "MSG_BROADCAST", "MSG_PRIVATE", "HISTORY", "PING", "LOGOUT"}
+CLIENT_TYPES = {"LOGIN", "MSG_BROADCAST", "MSG_PRIVATE", "HISTORY", "PING", "LOGOUT",
+                "KICK", "SET_ROLE"}
 SERVER_TYPES = {"STATUS", "ACK", "PONG", "HISTORY", "MSG_BROADCAST", "MSG_PRIVATE"}
+
+ROLES = ("admin", "user", "viewer")
+DEFAULT_ROLE = "user"
+FORBIDDEN = "FORBIDDEN"          # STATUS kodu
+ROLE_CHANGED = "ROLE_CHANGED"    # STATUS kodu
 ```
 
 ---
@@ -162,6 +189,7 @@ def make_packet(type, sender="", receiver="", payload="", msg_id="", timestamp=N
 def encode_packet(pkt: dict) -> bytes          # JSON + b"\n"
 def decode_line(line: bytes) -> dict           # hatalıysa ProtocolError
 def status_packet(code, text="", users=None) -> dict
+def history_packets(messages: list[dict]) -> list[dict]   # geçmişi 8192 B sınırına sığan paketlere böler
 ```
 
 ### 6.2 `database.py` — Grup 1
@@ -176,6 +204,8 @@ class Database:
     def save_message(self, msg_id, sender, receiver, timestamp, payload, created_at: float) -> bool  # False = duplicate
     def get_recent_history(self, username, limit=50) -> list[dict]   # eskiden yeniye
     def count_messages(self) -> int             # stres testi için
+    def get_role(self, username) -> str | None   # kullanıcı yoksa None
+    def set_role(self, username, role) -> bool   # False = kullanıcı yok
     def close(self) -> None
 ```
 
@@ -188,6 +218,7 @@ def validate_password(pw: str) -> bool
 def check_login(db, username, password, now: float | None = None) -> str   # "OK" | "LOGIN_FAIL" | "LOCKED"
 def sanitize_text(text: str) -> str
 def validate_packet(pkt: dict, authenticated: bool) -> tuple[bool, str]      # (ok, status_code)
+def check_permission(role: str, action: str) -> bool                         # action = paket tipi; girişten sonra çağrılır
 class RateLimiter:
     def __init__(self, rate=5, per=1.0)
     def allow(self, now: float | None = None) -> bool
@@ -223,6 +254,8 @@ class ClientConnection:
     def start(self) -> None                  # arka plan thread'lerini başlatır, hemen döner
     def send_chat(self, text: str, receiver: str = "") -> str   # msg_id döner; thread-safe
     def request_history(self) -> None
+    def kick(self, username: str) -> None
+    def set_role(self, username: str, role: str) -> None
     def logout(self) -> None
     rtt_log: list[tuple[str, int, float]]    # (msg_id, paket_bayt, rtt_ms) — performans ölçümü için
 ```
@@ -232,9 +265,10 @@ class ClientConnection:
 | Olay | Örnek |
 |---|---|
 | `("login_ok", users)` | `("login_ok", ["ali", "ayse"])` |
+| `("role", role)` | `("role", "viewer")` — ilk girişte, yeniden bağlanınca ve `ROLE_CHANGED` gelince |
 | `("login_fail", code, text)` | `("login_fail", "LOCKED", "...")` — yeniden bağlanma **denenmez** |
 | `("message", pkt)` | gelen grup/özel mesaj |
-| `("history", messages)` | |
+| `("history", messages)` | Birden fazla gelebilir; GUI listeye ekler, listeyi silip yeniden yazmaz |
 | `("users", users)` / `("join", name)` / `("leave", name)` | |
 | `("ack", msg_id)` / `("not_delivered", msg_id)` | |
 | `("status", code, text)` | `RATE_LIMIT`, `UNKNOWN_USER`, `BAD_PACKET` ... |
@@ -252,7 +286,8 @@ CREATE TABLE IF NOT EXISTS users (
     salt            BLOB NOT NULL,
     password_hash   BLOB NOT NULL,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
-    lockout_until   REAL    NOT NULL DEFAULT 0
+    lockout_until   REAL    NOT NULL DEFAULT 0,
+    role            TEXT    NOT NULL DEFAULT 'user'   -- admin, user, viewer
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -268,3 +303,5 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_receiver ON messages(receiver);
 CREATE INDEX IF NOT EXISTS idx_messages_sender   ON messages(sender);
 ```
+
+Eski `chat.db` dosyalarında `role` sütunu yoktur. `init_db()` sütun eksikse `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'` ile ekler.
