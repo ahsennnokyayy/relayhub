@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS users (
     salt            BLOB NOT NULL,
     password_hash   BLOB NOT NULL,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
-    lockout_until   REAL    NOT NULL DEFAULT 0
+    lockout_until   REAL    NOT NULL DEFAULT 0,
+    role            TEXT    NOT NULL DEFAULT 'user'
 );
 CREATE TABLE IF NOT EXISTS messages (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -30,6 +31,9 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_receiver ON messages(receiver);
 CREATE INDEX IF NOT EXISTS idx_messages_sender   ON messages(sender);
 """
+
+# Old chat.db files (PROTOKOL.md v1.0) have no role column. init_db adds it with this command.
+ADD_ROLE_COLUMN = "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'"
 
 
 class Database:
@@ -51,6 +55,12 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             # IF NOT EXISTS in SCHEMA makes a second call harmless.
             self._conn.executescript(SCHEMA)
+            # A table that already existed is not changed by CREATE TABLE IF NOT EXISTS,
+            # so check its columns and add role if it is missing.
+            columns = [row["name"] for row in self._conn.execute("PRAGMA table_info(users)")]
+            if "role" not in columns:
+                # Existing users get the default role 'user'.
+                self._conn.execute(ADD_ROLE_COLUMN)
             self._conn.commit()
 
     def register_user(self, username, salt, password_hash):
