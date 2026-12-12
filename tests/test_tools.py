@@ -228,7 +228,7 @@ class TestPlotResults(unittest.TestCase):
     def write(self, name, rows):
         """Write an RTT CSV with stress_test.write_csv and return its path."""
         path = os.path.join(self.dir, name)
-        st.write_csv(path, st.CSV_HEADER, rows, {3: 6, 4: 6, 5: 3})
+        st.write_csv(path, st.CSV_HEADER, rows, st.CSV_FLOAT_DIGITS)
         return path
 
     def test_load_csv_round_trip(self):
@@ -294,6 +294,7 @@ class TestPlotResults(unittest.TestCase):
     def test_main_writes_figures_and_tables(self):
         """With E1-E4 CSVs present, main() writes the three figures and both tables."""
         def rows(n_clients):
+            """Return one RTT row per client, 10 ms apart."""
             return [(st.make_username(i + 1), f"m{i}", 300, i * 0.01, i * 0.01 + 0.01, 10.0)
                     for i in range(n_clients)]
         names = ["e1_clients_1.csv", "e1_clients_5.csv", "e2_size_50.csv", "e2_size_200.csv",

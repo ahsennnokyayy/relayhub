@@ -72,6 +72,7 @@ LOGIN_FATAL_CODES = ("SERVER_FULL", "TOO_MANY_FROM_IP", "LOGIN_TIMEOUT")
 CSV_HEADER = ("client", "msg_id", "packet_bytes", "t_send", "t_ack", "rtt_ms")
 E2E_HEADER = ("sender", "receiver", "msg_id", "t_send", "t_recv", "latency_ms")
 E2E_SUFFIX = "_e2e"
+CSV_FLOAT_DIGITS = {3: 6, 4: 6, 5: 3}  # column index -> decimals (times in s, latency in ms)
 
 
 class ClientRun:
@@ -578,8 +579,8 @@ def main(argv=None):
 
     rows = build_rows(runs, t0)
     e2e_rows = build_e2e_rows(runs, t0)
-    write_csv(cfg.out, CSV_HEADER, rows, {3: 6, 4: 6, 5: 3})
-    write_csv(e2e_path(cfg.out), E2E_HEADER, e2e_rows, {3: 6, 4: 6, 5: 3})
+    write_csv(cfg.out, CSV_HEADER, rows, CSV_FLOAT_DIGITS)
+    write_csv(e2e_path(cfg.out), E2E_HEADER, e2e_rows, CSV_FLOAT_DIGITS)
     summary = summarize(runs, rows, e2e_rows, wall_sec)
     link_bps = cfg.link_mbps * BITS_PER_MEGABIT if cfg.link_mbps else None
     log_summary(cfg, runs, summary, link_bps)
