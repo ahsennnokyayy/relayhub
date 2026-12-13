@@ -2,6 +2,7 @@
 
 Owner: Group 5
 These tests exercise only the pure-Python logic in client.py (ChatState,
+role handling, slash-command parsing, format_kicked_message,
 format_message_line, format_login_error, parse_args). No Tkinter window is
 ever created, so the suite runs headlessly on any machine.
 
@@ -10,7 +11,14 @@ Run all tests from the repository root:  python -m unittest discover tests -v
 
 import unittest
 
-from client import ChatState, format_login_error, format_message_line, parse_args
+from client import (
+    ChatState,
+    format_kicked_message,
+    format_login_error,
+    format_message_line,
+    parse_args,
+    parse_command,
+)
 from protocol import new_msg_id
 
 
@@ -182,7 +190,7 @@ class TestDeliveryStatus(unittest.TestCase):
 
 
 class TestUsersJoinLeaveKickedAndArgs(unittest.TestCase):
-    """users, join, leave, KICKED state handling, parse_args, and format_login_error."""
+    """users, join, leave, offline private chats, KICKED message, parse_args, and login errors."""
 
     def setUp(self):
         self.state = ChatState("ayse")
@@ -202,10 +210,39 @@ class TestUsersJoinLeaveKickedAndArgs(unittest.TestCase):
         self.assertNotIn("mehmet", self.state.online_users)
         self.assertIn("left the chat", self.state.conversations[""][-1]["line"])
 
+    def test_private_chat_stays_in_visible_rows_after_peer_leaves(self):
+        self.state.handle_event(("join", "mehmet"))
+        self.state.add_own_message(new_msg_id(), "Selam", "mehmet", "14:00:00")
+        self.state.handle_event(("leave", "mehmet"))
+        self.assertNotIn("mehmet", self.state.online_users)
+        rows = {key: label for key, label, _unread in self.state.visible_rows()}
+        self.assertIn("mehmet", rows)
+        self.assertIn("offline", rows["mehmet"])
+
+    def test_incoming_private_chat_stays_in_visible_rows_after_peer_leaves_and_rejoins(self):
+        self.state.handle_event(("join", "mehmet"))
+        pkt = make_pkt("mehmet", "Merhaba", receiver="ayse", ptype="MSG_PRIVATE")
+        self.state.handle_event(("message", pkt))
+        self.state.handle_event(("leave", "mehmet"))
+        visible_keys = [key for key, _label, _unread in self.state.visible_rows()]
+        self.assertEqual(visible_keys.count("mehmet"), 1)
+        # Rejoining moves peer back to online list without duplication.
+        self.state.handle_event(("join", "mehmet"))
+        rows = [(key, label) for key, label, _unread in self.state.visible_rows() if key == "mehmet"]
+        self.assertEqual(rows, [("mehmet", "mehmet")])
+
     def test_status_event_adds_system_line(self):
         result = self.state.handle_event(("status", "RATE_LIMIT", "Rate limit exceeded"))
         self.assertEqual(result["code"], "RATE_LIMIT")
         self.assertIn("Rate limit exceeded", self.state.conversations[""][-1]["line"])
+
+    def test_format_kicked_message_includes_reason(self):
+        msg = format_kicked_message("Kicked by admin ali")
+        self.assertIn("Kicked by admin ali", msg)
+
+    def test_format_kicked_message_handles_empty_reason(self):
+        msg = format_kicked_message("")
+        self.assertTrue(len(msg) > 0)
 
     def test_parse_args_defaults(self):
         args = parse_args([])
@@ -225,6 +262,66 @@ class TestUsersJoinLeaveKickedAndArgs(unittest.TestCase):
     def test_format_login_error_unknown_code_falls_back_to_text(self):
         message = format_login_error("SOME_NEW_CODE", "Server said something new")
         self.assertEqual(message, "Server said something new")
+
+
+class TestRolesAndCommands(unittest.TestCase):
+    """Role transitions (admin/user/viewer) and /kick, /role slash command parsing."""
+
+    def setUp(self):
+        self.state = ChatState("ayse")
+
+    def test_default_role_is_user_and_can_send(self):
+        self.assertEqual(self.state.role, "user")
+        self.assertTrue(self.state.can_send())
+        self.assertFalse(self.state.is_admin())
+
+    def test_viewer_role_disables_sending_and_user_reenables_it(self):
+        first = self.state.handle_event(("role", "viewer"))
+        self.assertEqual(self.state.role, "viewer")
+        self.assertFalse(self.state.can_send())
+        self.assertFalse(first["changed"])
+
+        second = self.state.handle_event(("role", "user"))
+        self.assertEqual(self.state.role, "user")
+        self.assertTrue(self.state.can_send())
+        self.assertTrue(second["changed"])
+        self.assertIn("user", second["entry"]["line"])
+
+    def test_admin_role_enables_admin_flag(self):
+        self.state.handle_event(("role", "admin"))
+        self.assertTrue(self.state.is_admin())
+        self.assertTrue(self.state.can_send())
+
+    def test_unknown_role_event_is_ignored(self):
+        self.state.handle_event(("role", "user"))
+        result = self.state.handle_event(("role", "superadmin"))
+        self.assertEqual(self.state.role, "user")
+        self.assertFalse(result["changed"])
+
+    def test_parse_command_ignores_normal_messages(self):
+        self.assertIsNone(parse_command("Hello everyone"))
+        self.assertIsNone(parse_command("   normal text"))
+
+    def test_parse_command_kick_valid_and_invalid(self):
+        self.assertEqual(parse_command("/kick mehmet"), {"cmd": "kick", "username": "mehmet"})
+        self.assertEqual(parse_command("/kick")["cmd"], "error")
+        self.assertEqual(parse_command("/kick SERVER")["cmd"], "error")
+
+    def test_parse_command_role_valid_and_invalid(self):
+        self.assertEqual(
+            parse_command("/role mehmet viewer"),
+            {"cmd": "role", "username": "mehmet", "role": "viewer"},
+        )
+        self.assertEqual(
+            parse_command("/role ali ADMIN"),
+            {"cmd": "role", "username": "ali", "role": "admin"},
+        )
+        self.assertEqual(parse_command("/role mehmet")["cmd"], "error")
+        self.assertEqual(parse_command("/role mehmet owner")["cmd"], "error")
+
+    def test_parse_command_unknown_command(self):
+        result = parse_command("/ban mehmet")
+        self.assertEqual(result["cmd"], "error")
 
 
 if __name__ == "__main__":
