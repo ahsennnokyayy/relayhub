@@ -19,6 +19,12 @@ End-to-end CSV (<out>_e2e.csv): sender, receiver, msg_id, t_send, t_recv, latenc
     One row per broadcast copy, from the send_chat call to the moment the receiving client reads
     the message from its event queue (Phase 1 section 3.1.4, without the GUI polling step).
     All clients run in this process and share one perf_counter clock, so no clock skew applies.
+Login time (summary only): from starting the connection to the "login_ok" event of the
+    successful attempt: TCP connect, LOGIN packet, the server's PBKDF2 password hash and its
+    database read/write. TLS is not used and the history sent after LOGIN_OK is not included.
+    All clients log in at the same time; "register" on a new database, "login" after that.
+    On an existing database every client first tries "register", which the server also hashes
+    before it answers USER_EXISTS, so with many clients the login times include that extra load.
 tools/plot_results.py expects the experiment file names listed in its docstring.
 """
 
@@ -84,6 +90,8 @@ class ClientRun:
         self.conn = None
         self.events = None  # event_queue of conn
         self.logged_in = False
+        self.login_ms = None  # connection start to "login_ok" of the successful attempt
+        self.login_mode = ""  # "register" or "login", the mode that succeeded
         self.error = ""
         self.sent = {}  # msg_id -> perf_counter() just before send_chat
         self.sizes = {}  # msg_id -> encoded packet size in bytes, measured at send time
@@ -196,9 +204,12 @@ def try_login(run, cfg, mode, stop):
     for attempt in range(MAX_RETRIES + 1):
         events = queue.Queue()
         conn = ClientConnection(cfg.host, cfg.port, run.username, password, mode, events)
+        t_start = time.perf_counter()
         conn.start()
         outcome = wait_login(events, LOGIN_WAIT_SEC, stop)
         if outcome[0] == "ok":
+            run.login_mode = mode
+            run.login_ms = (time.perf_counter() - t_start) * MS_PER_SEC
             run.conn, run.events, run.logged_in = conn, events, True
             return outcome
         stop_quietly(conn)
@@ -456,10 +467,14 @@ def summarize(runs, rows, e2e_rows, wall_sec):
     rtts = [row[5] for row in rows if row[5] is not None]
     rtt = describe(rtts)
     e2e = describe([row[5] for row in e2e_rows])
+    login_times = [r.login_ms for r in runs if r.login_ms is not None]
+    login = describe(login_times)
     summary = {"sent": sent, "acked": acked, "lost": sent - acked, "rtt_samples": len(rtts),
                "wall_sec": wall_sec,
                "mean_rtt": rtt[0], "p95_rtt": rtt[1], "max_rtt": rtt[2],
                "mean_e2e": e2e[0], "p95_e2e": e2e[1], "max_e2e": e2e[2],
+               "login_samples": len(login_times),
+               "mean_login": login[0], "p95_login": login[1], "max_login": login[2],
                "deliveries": len(e2e_rows), "elapsed_sec": 0.0, "throughput_bps": 0.0,
                "acked_bytes": 0, "mean_packet_bytes": 0.0}
     if rows:
@@ -490,11 +505,17 @@ def count_db_messages(db_path):
 
 
 def log_summary(cfg, runs, summary, link_bps):
-    """Log totals, RTT and end-to-end statistics, throughput and optional RDT 3.0 values."""
+    """Log totals, login time, RTT and end-to-end statistics, throughput and RDT 3.0 values."""
     logged_in = sum(r.logged_in for r in runs)
     log.info("---- stress test summary (%s, %d clients x %d messages, %d chars) ----",
              cfg.mode, cfg.clients, cfg.messages, cfg.size)
     log.info("clients logged in : %d / %d", logged_in, cfg.clients)
+    if summary["mean_login"] is not None:
+        modes = "/".join(sorted({r.login_mode for r in runs
+                                 if r.login_ms is not None and r.login_mode}))
+        log.info("login time m/p95/max: %.2f / %.2f / %.2f ms (%d clients, %s)",
+                 summary["mean_login"], summary["p95_login"], summary["max_login"],
+                 summary["login_samples"], modes)
     log.info("messages sent     : %d", summary["sent"])
     log.info("ACKs received     : %d", summary["acked"])
     undelivered = sum(r.undelivered for r in runs)
