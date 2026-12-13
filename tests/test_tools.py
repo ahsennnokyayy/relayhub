@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -196,11 +197,37 @@ class TestRows(unittest.TestCase):
         self.assertEqual(summary["acked_bytes"], 1000)
         self.assertAlmostEqual(summary["throughput_bps"], 8000.0)  # 1000 B x 8 / 1 s
 
+    def test_summarize_login_time(self):
+        """Login statistics use only the clients that logged in."""
+        runs = [st.ClientRun(st.make_username(i)) for i in range(1, 4)]
+        runs[0].login_ms, runs[1].login_ms = 100.0, 300.0  # runs[2] never logged in
+        summary = st.summarize(runs, [], [], wall_sec=1.0)
+        self.assertEqual(summary["login_samples"], 2)
+        self.assertEqual((summary["mean_login"], summary["p95_login"], summary["max_login"]),
+                         (200.0, 300.0, 300.0))
+
+    def test_log_summary_login_line(self):
+        """The login line lists the modes that succeeded and is left out if nobody logged in."""
+        cfg = SimpleNamespace(mode=st.MODE_STOPWAIT, clients=2, messages=1, size=10)
+        runs = [st.ClientRun("stress_01"), st.ClientRun("stress_02")]
+        for run, mode, login_ms in zip(runs, ("register", "login"), (100.0, 300.0)):
+            run.logged_in, run.login_mode, run.login_ms = True, mode, login_ms
+        with self.assertLogs(st.log, level="INFO") as logs:
+            st.log_summary(cfg, runs, st.summarize(runs, [], [], 1.0), None)
+        login_lines = [line for line in logs.output if "login time" in line]
+        self.assertEqual(len(login_lines), 1)
+        self.assertIn("(2 clients, login/register)", login_lines[0])
+        idle = [st.ClientRun("stress_01")]
+        with self.assertLogs(st.log, level="INFO") as logs:
+            st.log_summary(cfg, idle, st.summarize(idle, [], [], 1.0), None)
+        self.assertFalse(any("login time" in line for line in logs.output))
+
     def test_summarize_edge_cases(self):
         """No rows and a zero elapsed time give zero throughput instead of an error."""
         empty = st.summarize([], [], [], wall_sec=0.0)
         self.assertEqual((empty["sent"], empty["throughput_bps"]), (0, 0.0))
         self.assertIsNone(empty["mean_rtt"])
+        self.assertIsNone(empty["mean_login"])
         same_time = [("stress_01", "a", 500, 1.0, 1.0, 0.0)]
         self.assertEqual(st.summarize([], same_time, [], 1.0)["throughput_bps"], 0.0)
 
