@@ -18,10 +18,12 @@ from tkinter import filedialog, messagebox, ttk
 from client_net import ClientConnection
 from protocol import (
     DEFAULT_PORT,
+    DEFAULT_ROLE,
     LOCKOUT_SEC,
     MAX_TEXT_CHARS,
     PASSWORD_MAX,
     PASSWORD_MIN,
+    ROLES,
     ProtocolError,
     now_hhmmss,
 )
@@ -56,6 +58,51 @@ def format_login_error(code, text=""):
     return LOGIN_ERROR_MESSAGES.get(code, text or code)
 
 
+def format_kicked_message(text=""):
+    """Return the warning dialog message for STATUS KICKED, preserving the server reason."""
+    reason = (text or "").strip()
+    if reason:
+        return f"You were disconnected from the server.\nReason: {reason}"
+    return "You were disconnected from the server (logged in from another location or kicked by an admin)."
+
+
+def parse_command(text):
+    """Parse an admin slash command (/kick, /role).
+
+    Return None for normal chat messages (not starting with '/'), otherwise a dict:
+        {"cmd": "kick", "username": target}
+        {"cmd": "role", "username": target, "role": role}
+        {"cmd": "error", "message": explanation}
+    """
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return None
+    parts = stripped.split()
+    cmd = parts[0].lower()
+    if cmd == "/kick":
+        if len(parts) != 2:
+            return {"cmd": "error", "message": "Usage: /kick <username>"}
+        target = parts[1]
+        if not validate_username(target):
+            return {"cmd": "error", "message": f"Invalid username: {target}"}
+        return {"cmd": "kick", "username": target}
+    if cmd == "/role":
+        if len(parts) != 3:
+            return {"cmd": "error", "message": "Usage: /role <username> <admin|user|viewer>"}
+        target = parts[1]
+        new_role = parts[2].lower()
+        if not validate_username(target):
+            return {"cmd": "error", "message": f"Invalid username: {target}"}
+        if new_role not in ROLES:
+            allowed = ", ".join(ROLES)
+            return {"cmd": "error", "message": f"Unknown role '{new_role}'. Must be one of: {allowed}."}
+        return {"cmd": "role", "username": target, "role": new_role}
+    return {
+        "cmd": "error",
+        "message": f"Unknown command '{cmd}'. Available admin commands: /kick <username>, /role <username> <admin|user|viewer>",
+    }
+
+
 def format_message_line(pkt, me):
     """Return the text shown for one message, e.g. "[14:32:05] ayse: Hello"."""
     timestamp = pkt.get("timestamp", "")
@@ -69,24 +116,34 @@ def format_message_line(pkt, me):
 # be exercised headlessly by tests/test_client_logic.py.
 # ---------------------------------------------------------------------------
 class ChatState:
-    """Holds every conversation, the unread counters and the online user list.
+    """Holds every conversation, the unread counters, user role and online user list.
 
     ChatWindow owns one ChatState and redraws its widgets from it; nothing in
     this class touches Tkinter, so it can be unit tested on its own.
     """
 
-    def __init__(self, username):
+    def __init__(self, username, role=DEFAULT_ROLE):
         """Create an empty state for a freshly logged-in user."""
         self.username = username
-        self.role = None
+        self.role = role if role in ROLES else DEFAULT_ROLE
+        self._role_seen = False
         self.active = GENERAL
         self.online_users = []             # usernames online now, excluding self
-        self.offline_with_history = set()  # peers with a private chat who went offline
+        self.offline_with_history = set()  # peers with a private chat (kept visible when offline)
         self.conversations = {GENERAL: []}   # key -> list of entry dicts
         self.seen_ids = {GENERAL: set()}     # key -> set of msg_id already shown
         self.unread = {GENERAL: 0}           # key -> unread count
         self.msg_index = {}                  # msg_id -> (key, index in conversations[key])
         self.connection = {"state": "connected", "attempt": 0, "delay": 0, "reason": ""}
+
+    # -- role helpers ---------------------------------------------------
+    def can_send(self):
+        """Return True if the current role is allowed to send chat messages."""
+        return self.role != "viewer"
+
+    def is_admin(self):
+        """Return True if the current role can issue /kick and /role commands."""
+        return self.role == "admin"
 
     # -- helpers --------------------------------------------------------
     def _ensure_conv(self, key):
@@ -112,7 +169,7 @@ class ChatState:
                 rows.append((peer, peer, self.unread.get(peer, 0)))
         offline_only = self.offline_with_history - set(self.online_users)
         for peer in sorted(offline_only):
-            rows.append((peer, peer, self.unread.get(peer, 0)))
+            rows.append((peer, f"{peer} (offline)", self.unread.get(peer, 0)))
         return rows
 
     def select(self, key):
@@ -152,7 +209,7 @@ class ChatState:
         entry = self._append_message(key, pkt, mine, status=status)
         if count_unread and key != self.active:
             self.unread[key] = self.unread.get(key, 0) + 1
-        if key not in self.online_users and key != GENERAL:
+        if key != GENERAL:
             self.offline_with_history.add(key)
         return key, entry
 
@@ -175,6 +232,8 @@ class ChatState:
         }
         if msg_id:
             self.seen_ids[key].add(msg_id)
+        if key != GENERAL:
+            self.offline_with_history.add(key)
         return key, self._append_message(key, pkt, mine=True)
 
     def add_system_line(self, key, text):
@@ -208,6 +267,18 @@ class ChatState:
         if name == "history":
             added = self.add_history(event[1])
             return {"type": name, "added": added}
+        if name == "role":
+            new_role = event[1]
+            if new_role not in ROLES:
+                return {"type": name, "role": self.role, "changed": False, "entry": None}
+            changed = self._role_seen and new_role != self.role
+            self.role = new_role
+            self._role_seen = True
+            entry = None
+            if changed:
+                target = self.active if self.active in self.conversations else GENERAL
+                entry = self.add_system_line(target, f"Your role was changed to {new_role}.")
+            return {"type": name, "role": new_role, "changed": changed, "entry": entry}
         if name == "users":
             users = [u for u in event[1] if u != self.username]
             self.online_users = users
@@ -417,7 +488,8 @@ class ChatWindow:
         self.root = root
         self.conn = conn
         self.event_queue = event_queue
-        self.state = ChatState(username)
+        initial_role = getattr(conn, "role", DEFAULT_ROLE)
+        self.state = ChatState(username, role=initial_role)
         self.state.online_users = [u for u in (initial_users or []) if u != username]
         self._host, self._port, self._use_tls = host, port, use_tls
         self._text_frames = {}         # conversation key -> ttk.Frame (text + scrollbar)
@@ -426,7 +498,7 @@ class ChatWindow:
         self._poll_job = None
         self._stopped = False
 
-        root.title(f"RelayHub — {username}")
+        root.title(f"RelayHub — {username} ({self.state.role})")
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.rowconfigure(0, weight=1)
         root.columnconfigure(1, weight=1)
@@ -434,7 +506,7 @@ class ChatWindow:
         # Left panel: conversation list
         left = ttk.Frame(root, padding=4)
         left.grid(row=0, column=0, sticky="ns")
-        self.user_list = tk.Listbox(left, width=22, exportselection=False)
+        self.user_list = tk.Listbox(left, width=24, exportselection=False)
         self.user_list.pack(fill="y", expand=True)
         self.user_list.bind("<<ListboxSelect>>", self._on_select_conversation)
 
@@ -466,7 +538,7 @@ class ChatWindow:
 
         self._get_text_widget(GENERAL)
         self._refresh_user_list()
-        self._update_status_bar()
+        self._apply_role()
         self.process_events()
 
     # -- widget helpers ---------------------------------------------------
@@ -564,8 +636,24 @@ class ChatWindow:
         self.state.select(key)
         self._refresh_user_list()
 
+    def _apply_role(self):
+        """Show the current role in title/status bar and lock/unlock input for viewers."""
+        self.root.title(f"RelayHub — {self.state.username} ({self.state.role})")
+        self._update_status_bar()
+        if not self.state.can_send():
+            self.input_entry.state(["disabled"])
+            self.send_button.state(["disabled"])
+            self.counter_label.configure(text="Read-only (viewer)", foreground="gray")
+        else:
+            self.input_entry.state(["!disabled"])
+            self._on_input_changed(None)
+
     def _on_input_changed(self, _event):
         """Update the live character counter and disable Send over the limit."""
+        if not self.state.can_send():
+            self.send_button.state(["disabled"])
+            self.counter_label.configure(text="Read-only (viewer)", foreground="gray")
+            return
         length = len(self.input_var.get())
         self.counter_label.configure(text=f"{length}/{MAX_TEXT_CHARS}")
         if length > MAX_TEXT_CHARS:
@@ -582,7 +670,8 @@ class ChatWindow:
         if conn["state"] == "connected":
             self.status_bar.configure(bg="#2e7d32")
             self.status_var.set(
-                f"Connected: {self._host}:{self._port} · User: {self.state.username} · TLS: {tls_text}")
+                f"Connected: {self._host}:{self._port} · User: {self.state.username} "
+                f"· Role: {self.state.role} · TLS: {tls_text}")
         elif conn["state"] == "reconnecting":
             self.status_bar.configure(bg="#f9a825")
             self.status_var.set(
@@ -591,11 +680,51 @@ class ChatWindow:
             self.status_bar.configure(bg="#f9a825")
             self.status_var.set("Connection lost — reconnecting...")
 
-    # -- sending ------------------------------------------------------------
+    # -- sending & admin commands -------------------------------------------
+    def _handle_command(self, command):
+        """Run a parsed slash command (/kick or /role) for admins."""
+        target_conv = self.state.active
+        if command["cmd"] == "error":
+            entry = self.state.add_system_line(target_conv, f"System: {command['message']}")
+            self._insert_entry(self._get_text_widget(target_conv), entry)
+            return
+        if not self.state.is_admin():
+            entry = self.state.add_system_line(
+                target_conv, "System: Only admins can use /kick and /role commands.")
+            self._insert_entry(self._get_text_widget(target_conv), entry)
+            self.input_var.set("")
+            self._on_input_changed(None)
+            return
+        if command["cmd"] == "kick":
+            target = command["username"]
+            self.conn.kick(target)
+            entry = self.state.add_system_line(target_conv, f"System: Kick request sent for {target}.")
+            self._insert_entry(self._get_text_widget(target_conv), entry)
+        elif command["cmd"] == "role":
+            target = command["username"]
+            new_role = command["role"]
+            try:
+                self.conn.set_role(target, new_role)
+            except ValueError as exc:
+                entry = self.state.add_system_line(target_conv, f"System: {exc}")
+                self._insert_entry(self._get_text_widget(target_conv), entry)
+                return
+            entry = self.state.add_system_line(
+                target_conv, f"System: Role change request sent: {target} -> {new_role}.")
+            self._insert_entry(self._get_text_widget(target_conv), entry)
+        self.input_var.set("")
+        self._on_input_changed(None)
+
     def _send(self):
-        """Validate and send the text in the input box, then echo it locally."""
+        """Validate and send a message or admin command, then echo messages locally."""
+        if not self.state.can_send():
+            return
         raw = self.input_var.get()
         if len(raw) > MAX_TEXT_CHARS:
+            return
+        command = parse_command(raw)
+        if command is not None:
+            self._handle_command(command)
             return
         if not sanitize_text(raw):
             messagebox.showwarning("Empty message", "Cannot send an empty or control-characters-only message.")
@@ -608,6 +737,7 @@ class ChatWindow:
             return
         key, entry = self.state.add_own_message(msg_id, raw, receiver, now_hhmmss())
         self._insert_entry(self._get_text_widget(key), entry)
+        self._refresh_user_list()
         self.input_var.set("")
         self._on_input_changed(None)
 
@@ -643,6 +773,10 @@ class ChatWindow:
             for key in keys:
                 self._redraw_conversation(key)
             self._refresh_user_list()
+        elif kind == "role":
+            self._apply_role()
+            if result.get("entry") is not None:
+                self._insert_entry(self._get_text_widget(self.state.active), result["entry"])
         elif kind == "users":
             self._refresh_user_list()
         elif kind in ("join", "leave"):
@@ -660,13 +794,12 @@ class ChatWindow:
                 self._insert_entry(self._get_text_widget(GENERAL), result["entry"])
 
     def _on_kicked(self, text):
-        """Handle an account being logged in from another location: warn, then re-show the login form."""
+        """Handle KICKED (admin kick or duplicate login): show reason, then re-show the login form."""
         self._stopped = True
         if self._poll_job is not None:
             self.root.after_cancel(self._poll_job)
             self._poll_job = None
-        messagebox.showwarning(
-            "Logged out", text or "Your account was logged in from another location.")
+        messagebox.showwarning("Disconnected", format_kicked_message(text))
         username, host, port, use_tls = self.state.username, self._host, self._port, self._use_tls
         for child in self.root.winfo_children():
             child.destroy()
