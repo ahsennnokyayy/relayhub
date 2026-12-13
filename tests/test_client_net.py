@@ -17,10 +17,13 @@ from reliability import PacketBuffer
 class FakeServer:
     """Accepts connections, answers LOGIN with LOGIN_OK and MSG_* with ACK."""
 
-    def __init__(self, drop_first=False, login_reply="LOGIN_OK"):
+    def __init__(self, drop_first=False, login_reply="LOGIN_OK", role="user"):
         self.drop_first = drop_first
         self.login_reply = login_reply
+        self.role = role              # sent as the `text` of LOGIN_OK
         self.logins = []
+        self.received = []            # every non-LOGIN packet the server got
+        self.last_conn = None
         self.stopping = threading.Event()
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.bind(("127.0.0.1", 0))
@@ -44,6 +47,7 @@ class FakeServer:
 
     def _handle(self, conn, n):
         conn.settimeout(0.2)
+        self.last_conn = conn
         buf = PacketBuffer()
         while not self.stopping.is_set():
             try:
@@ -58,15 +62,21 @@ class FakeServer:
                 if pkt["type"] == "LOGIN":
                     self.logins.append(pkt["payload"])
                     conn.sendall(encode_packet(
-                        status_packet(self.login_reply, "x",
+                        status_packet(self.login_reply, self.role,
                                       users=["ali", "ayse"] if n == 0 else ["ayse"])))
                     if self.drop_first and n == 0:
                         conn.close()
                         return
+                elif pkt["type"] in ("KICK", "SET_ROLE"):
+                    self.received.append(pkt)
                 elif pkt["type"] in ("MSG_BROADCAST", "MSG_PRIVATE"):
                     conn.sendall(encode_packet(
                         make_packet("ACK", sender="SERVER", msg_id=pkt["msg_id"])))
         conn.close()
+
+    def push(self, pkt):
+        """Send a packet to the most recent client connection."""
+        self.last_conn.sendall(encode_packet(pkt))
 
     def close(self):
         self.stopping.set()
@@ -135,6 +145,73 @@ class TestClientConnection(unittest.TestCase):
         ev, _ = wait_for(self.events, "login_fail")
         self.assertEqual(ev[1], "LOGIN_FAIL")
         self.assertTrue(self.events.empty())
+
+    def test_role_event_after_login(self):
+        server = FakeServer(role="viewer")
+        self.addCleanup(server.close)
+        conn = self.make(server)
+        conn.start()
+        wait_for(self.events, "login_ok")
+        ev, _ = wait_for(self.events, "role")
+        self.assertEqual(ev[1], "viewer")
+        self.assertEqual(conn.role, "viewer")
+
+    def test_role_event_after_reconnect(self):
+        server = FakeServer(drop_first=True, role="admin")
+        self.addCleanup(server.close)
+        self.make(server).start()
+        wait_for(self.events, "login_ok")
+        wait_for(self.events, "role")
+        wait_for(self.events, "reconnected")
+        ev, seen = wait_for(self.events, "role")
+        self.assertEqual(ev[1], "admin")
+        self.assertEqual([e[0] for e in seen], ["users", "role"])  # list refresh, then role
+
+    def test_unknown_role_text_falls_back_to_default(self):
+        server = FakeServer(role="Welcome!")
+        self.addCleanup(server.close)
+        self.make(server).start()
+        wait_for(self.events, "login_ok")
+        ev, _ = wait_for(self.events, "role")
+        self.assertEqual(ev[1], "user")
+
+    def test_role_changed_becomes_role_event(self):
+        server = FakeServer()
+        self.addCleanup(server.close)
+        conn = self.make(server)
+        conn.start()
+        wait_for(self.events, "login_ok")
+        wait_for(self.events, "role")
+        server.push(status_packet("ROLE_CHANGED", "viewer"))
+        ev, seen = wait_for(self.events, "role")
+        self.assertEqual(ev[1], "viewer")
+        self.assertEqual(conn.role, "viewer")
+        self.assertNotIn("status", [e[0] for e in seen])  # not a generic status event
+
+    def test_kick_and_set_role_send_packets(self):
+        server = FakeServer(role="admin")
+        self.addCleanup(server.close)
+        conn = self.make(server)
+        conn.start()
+        wait_for(self.events, "login_ok")
+        conn.kick("mehmet")
+        conn.set_role("ayse2", "viewer")
+        for _ in range(50):
+            if len(server.received) >= 2:
+                break
+            threading.Event().wait(0.1)
+        kick, role = server.received[0], server.received[1]
+        self.assertEqual((kick["type"], kick["receiver"], kick["payload"]), ("KICK", "mehmet", ""))
+        self.assertEqual((role["type"], role["receiver"], role["payload"]),
+                         ("SET_ROLE", "ayse2", "viewer"))
+        self.assertEqual((kick["msg_id"], role["msg_id"]), ("", ""))
+
+    def test_set_role_rejects_unknown_role(self):
+        server = FakeServer()
+        self.addCleanup(server.close)
+        conn = self.make(server)
+        with self.assertRaises(ValueError):
+            conn.set_role("ayse", "superuser")
 
     def test_unreachable_server_reports_login_fail(self):
         s = socket.socket()
