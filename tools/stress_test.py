@@ -6,6 +6,9 @@ Start the server with --test-mode first.
 Usage:
     python tools/stress_test.py --host 127.0.0.1 --port 5000 --clients 10 --messages 100 \
         --size 200 --mode stopwait --out results/stopwait_10.csv [--db chat.db]
+    Typical use (Phase 1 section 3.1.4: 50 clients, 5 messages/s in total):
+    python tools/stress_test.py --clients 50 --messages 6 --size 100 --interval 10 \
+        --out results/typical_50.csv [--db chat.db]
 
 RTT CSV (--out): client, msg_id, packet_bytes, t_send, t_ack, rtt_ms
     One row per ACKed message; losses are reported in the summary. t_send is seconds since all
@@ -34,6 +37,7 @@ import logging
 import math
 import os
 import queue
+import random
 import sys
 import threading
 import time
@@ -57,9 +61,11 @@ USER_PREFIX = "stress_"
 DEFAULT_CLIENTS = 10
 DEFAULT_MESSAGES = 100
 DEFAULT_SIZE = 200
+DEFAULT_INTERVAL_SEC = 0.0  # 0: each client sends as fast as the mode allows
 
 MS_PER_SEC = 1000.0
 BITS_PER_BYTE = 8
+BITS_PER_KILOBIT = 1_000
 BITS_PER_MEGABIT = 1_000_000
 P95_FRACTION = 0.95
 
@@ -277,18 +283,45 @@ def drain_nowait(run, pending):
         handle_event(run, event, pending)
 
 
+def wait_until(run, target, pending, stop):
+    """Handle incoming events until perf_counter() reaches `target` (used by --interval)."""
+    while not stop.is_set() and not run.kicked:
+        remaining = target - time.perf_counter()
+        if remaining <= 0:
+            return
+        try:
+            event = run.events.get(timeout=min(remaining, EVENT_POLL_SEC))
+        except queue.Empty:
+            continue
+        handle_event(run, event, pending)
+
+
 def send_messages(run, cfg, stop):
-    """Send cfg.messages chat messages; stopwait waits for each ACK, pipeline does not."""
+    """Send cfg.messages chat messages; stopwait waits for each ACK, pipeline does not.
+
+    With cfg.interval > 0 the first message is sent at a random moment within the first
+    interval, so the clients do not all send together, and each next one cfg.interval later.
+    If a late ACK delays a send, the following one is still cfg.interval after it (no burst).
+    """
     pending = set()
+    next_send = None
+    if cfg.interval:
+        next_send = time.perf_counter() + random.uniform(0.0, cfg.interval)
     for seq in range(cfg.messages):
         if stop.is_set() or run.kicked:
             break
+        if next_send is not None:
+            wait_until(run, next_send, pending, stop)
+            if stop.is_set() or run.kicked:
+                break
         text = build_text(run.username, seq, cfg.size)
         t_send = time.perf_counter()
         msg_id = run.conn.send_chat(text)
         run.sent[msg_id] = t_send
         run.sizes[msg_id] = packet_size(run.username, text, msg_id)
         pending.add(msg_id)
+        if next_send is not None:
+            next_send = max(next_send, t_send) + cfg.interval
         if cfg.mode == MODE_STOPWAIT:
             collect_acks(run, pending, stop)
         else:
@@ -509,6 +542,9 @@ def log_summary(cfg, runs, summary, link_bps):
     logged_in = sum(r.logged_in for r in runs)
     log.info("---- stress test summary (%s, %d clients x %d messages, %d chars) ----",
              cfg.mode, cfg.clients, cfg.messages, cfg.size)
+    if cfg.interval:
+        log.info("sending schedule  : 1 message per client every %g s (%.2f messages/s offered "
+                 "by %d clients)", cfg.interval, cfg.clients / cfg.interval, cfg.clients)
     log.info("clients logged in : %d / %d", logged_in, cfg.clients)
     if summary["mean_login"] is not None:
         modes = "/".join(sorted({r.login_mode for r in runs
@@ -537,12 +573,19 @@ def log_summary(cfg, runs, summary, link_bps):
                  summary["p95_e2e"], summary["max_e2e"])
     log.info("total time        : %.3f s first send to last ACK, %.3f s wall",
              summary["elapsed_sec"], summary["wall_sec"])
-    log.info("throughput        : %.3f Mbit/s (%d ACKed bytes)",
-             summary["throughput_bps"] / BITS_PER_MEGABIT, summary["acked_bytes"])
+    if cfg.interval:
+        # Paced sending: this is the offered load, not the capacity measured in E1-E4.
+        log.info("throughput        : %.3f kbit/s offered load (%d ACKed bytes)",
+                 summary["throughput_bps"] / BITS_PER_KILOBIT, summary["acked_bytes"])
+    else:
+        log.info("throughput        : %.3f Mbit/s (%d ACKed bytes)",
+                 summary["throughput_bps"] / BITS_PER_MEGABIT, summary["acked_bytes"])
     statuses = sum((r.status_counts for r in runs), Counter())
     if statuses:
         log.warning("server STATUS codes after login: %s", dict(statuses))
-    if link_bps and cfg.mode == MODE_STOPWAIT and summary["mean_rtt"] is not None:
+    # U_sender assumes back-to-back stop-and-wait sending, so it is left out with --interval.
+    if (link_bps and cfg.mode == MODE_STOPWAIT and not cfg.interval
+            and summary["mean_rtt"] is not None):
         d_trans_ms, u_sender = rdt_metrics(summary["mean_packet_bytes"], summary["mean_rtt"],
                                            link_bps)
         log.info("RDT 3.0 (R = %.1f Mbit/s): D_trans = %.4f ms, U_sender = %.6f",
@@ -564,13 +607,17 @@ def parse_args(argv=None):
                         help="message text length in characters")
     parser.add_argument("--mode", choices=MODES, default=MODE_STOPWAIT,
                         help="stopwait waits for each ACK; pipeline sends without waiting")
+    parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SEC,
+                        help="seconds between the messages of one client (0 = no pause); "
+                             "each client starts at a random moment within the first interval")
     parser.add_argument("--out", required=True,
                         help="RTT CSV path; the end-to-end CSV is written next to it")
     parser.add_argument("--db", default=None,
                         help="chat.db of a server on this computer; checks R1 (new rows = "
                              "clients x messages)")
     parser.add_argument("--link-mbps", type=float, default=None,
-                        help="link speed R in Mbit/s; adds D_trans and U_sender in stopwait mode")
+                        help="link speed R in Mbit/s; adds D_trans and U_sender in stopwait mode "
+                             "without --interval")
     parser.add_argument("--log-level", type=str.upper, default="INFO", choices=LOG_LEVELS,
                         help="logging level")
     args = parser.parse_args(argv)
@@ -580,6 +627,8 @@ def parse_args(argv=None):
         parser.error(f"--size must be between 1 and {MAX_TEXT_CHARS}")
     if args.link_mbps is not None and not (math.isfinite(args.link_mbps) and args.link_mbps > 0):
         parser.error("--link-mbps must be a positive number")
+    if not (math.isfinite(args.interval) and args.interval >= 0):
+        parser.error("--interval must be zero or a positive number")
     return args
 
 

@@ -11,8 +11,11 @@ Run all tests from the repository root:  python -m unittest discover tests -v
 import csv
 import math
 import os
+import queue
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -48,6 +51,86 @@ class TestHelpers(unittest.TestCase):
         """Stress users are stress_01, stress_02, ... (GOREVLER.md 1C)."""
         self.assertEqual(st.make_username(1), "stress_01")
         self.assertEqual(st.make_username(50), "stress_50")
+
+    def test_parse_interval(self):
+        """--interval defaults to 0 (no pause); negative or non-finite values are rejected."""
+        self.assertEqual(st.parse_args(["--out", "x.csv"]).interval, 0.0)
+        self.assertEqual(st.parse_args(["--out", "x.csv", "--interval", "10"]).interval, 10.0)
+        for bad in ("-1", "nan", "inf"):
+            with self.subTest(value=bad), mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit):
+                    st.parse_args(["--out", "x.csv", "--interval", bad])
+
+    def test_wait_until_handles_events(self):
+        """wait_until returns at the target time and records the events that arrived meanwhile."""
+        run = st.ClientRun("stress_01")
+        run.events = queue.Queue()
+        run.events.put(("ack", "m1"))
+        pending = {"m1"}
+        target = time.perf_counter() + 0.05
+        st.wait_until(run, target, pending, threading.Event())
+        self.assertGreaterEqual(time.perf_counter(), target)
+        self.assertIn("m1", run.acked)
+        self.assertEqual(pending, set())
+
+    def test_wait_until_records_broadcasts(self):
+        """Broadcasts that arrive while waiting get their receive time."""
+        run = st.ClientRun("stress_01")
+        run.events = queue.Queue()
+        run.events.put(("message", {"msg_id": "m9"}))
+        st.wait_until(run, time.perf_counter() + 0.05, set(), threading.Event())
+        self.assertEqual([msg_id for msg_id, _ in run.received], ["m9"])
+
+    def test_wait_until_stops_early(self):
+        """wait_until returns promptly on stop or KICKED instead of waiting for the target."""
+        for kicked in (False, True):
+            with self.subTest(kicked=kicked):
+                run = st.ClientRun("stress_01")
+                run.events = queue.Queue()
+                stop = threading.Event()
+                if kicked:
+                    run.events.put(("status", "KICKED"))
+                else:
+                    stop.set()
+                started = time.perf_counter()
+                st.wait_until(run, started + 10.0, set(), stop)
+                self.assertLess(time.perf_counter() - started, 2 * st.EVENT_POLL_SEC)
+                self.assertEqual(run.kicked, kicked)
+
+    def test_send_messages_interval_stops_without_sending(self):
+        """With --interval a stop during the wait sends nothing."""
+        run = st.ClientRun("stress_01")
+        run.events = queue.Queue()
+        run.conn = mock.Mock()
+        stop = threading.Event()
+        stop.set()
+        cfg = SimpleNamespace(mode=st.MODE_STOPWAIT, messages=3, size=10, interval=10.0)
+        with mock.patch.object(st, "random") as rnd:
+            rnd.uniform.return_value = 0.0
+            st.send_messages(run, cfg, stop)
+        run.conn.send_chat.assert_not_called()
+
+    def test_send_messages_interval_spacing(self):
+        """A late send moves the next one: sends stay at least one interval apart."""
+        run = st.ClientRun("stress_01")
+        run.events = queue.Queue()
+        sends = iter(range(3))
+        run.conn = mock.Mock()
+        run.conn.send_chat.side_effect = lambda text: f"m{next(sends)}"
+        targets = []
+        cfg = SimpleNamespace(mode=st.MODE_PIPELINE, messages=3, size=10, interval=5.0)
+        clock = iter([100.0, 100.0, 107.0, 112.0, 112.0])  # start, send 0, late send 1, ...
+
+        def fake_wait(run_, target, pending, stop):
+            targets.append(target)
+
+        with mock.patch.object(st, "random") as rnd, \
+                mock.patch.object(st, "wait_until", side_effect=fake_wait), \
+                mock.patch.object(st.time, "perf_counter", side_effect=lambda: next(clock)), \
+                mock.patch.object(st, "collect_acks"):
+            rnd.uniform.return_value = 0.0
+            st.send_messages(run, cfg, threading.Event())
+        self.assertEqual(targets, [100.0, 105.0, 112.0])
 
     def test_build_text_length(self):
         """Message text has exactly the requested length and starts with the user tag."""
@@ -209,7 +292,7 @@ class TestRows(unittest.TestCase):
 
     def test_log_summary_login_line(self):
         """The login line lists the modes that succeeded and is left out if nobody logged in."""
-        cfg = SimpleNamespace(mode=st.MODE_STOPWAIT, clients=2, messages=1, size=10)
+        cfg = SimpleNamespace(mode=st.MODE_STOPWAIT, clients=2, messages=1, size=10, interval=0.0)
         runs = [st.ClientRun("stress_01"), st.ClientRun("stress_02")]
         for run, mode, login_ms in zip(runs, ("register", "login"), (100.0, 300.0)):
             run.logged_in, run.login_mode, run.login_ms = True, mode, login_ms
@@ -222,6 +305,21 @@ class TestRows(unittest.TestCase):
         with self.assertLogs(st.log, level="INFO") as logs:
             st.log_summary(cfg, idle, st.summarize(idle, [], [], 1.0), None)
         self.assertFalse(any("login time" in line for line in logs.output))
+
+    def test_log_summary_interval(self):
+        """With --interval the schedule is logged and U_sender is left out."""
+        runs = [st.ClientRun("stress_01")]
+        rows = [("stress_01", "m0", 300, 0.0, 0.01, 10.0)]
+        summary = st.summarize(runs, rows, [], 1.0)
+        link_bps = 100 * st.BITS_PER_MEGABIT
+        for interval, expect_rdt in ((0.0, True), (10.0, False)):
+            cfg = SimpleNamespace(mode=st.MODE_STOPWAIT, clients=50, messages=6, size=100,
+                                  interval=interval)
+            with self.subTest(interval=interval), self.assertLogs(st.log, level="INFO") as logs:
+                st.log_summary(cfg, runs, summary, link_bps)
+            text = "\n".join(logs.output)
+            self.assertEqual("RDT 3.0" in text, expect_rdt)
+            self.assertEqual("5.00 messages/s offered" in text, not expect_rdt)
 
     def test_summarize_edge_cases(self):
         """No rows and a zero elapsed time give zero throughput instead of an error."""
