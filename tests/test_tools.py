@@ -8,6 +8,7 @@ The plot_results tests are skipped when matplotlib is not installed.
 Run all tests from the repository root:  python -m unittest discover tests -v
 """
 
+import csv
 import math
 import os
 import sys
@@ -334,6 +335,18 @@ class TestPlotResults(unittest.TestCase):
                      pr.TABLE_E4, pr.TABLE_METRICS):
             with self.subTest(output=name):
                 self.assertGreater(os.path.getsize(os.path.join(self.dir, name)), 0)
+
+    def test_main_without_link_speed(self):
+        """Without --link-mbps the E2 figure has only the throughput panel and no U_sender."""
+        rows = [(st.make_username(1), "m0", 300, 0.0, 0.01, 10.0)]
+        for name in ("e2_size_50.csv", "e2_size_200.csv"):
+            self.write(name, rows)
+        with mock.patch.object(pr.logging, "basicConfig"):
+            self.assertEqual(pr.main(["--results", self.dir]), 0)
+        self.assertGreater(os.path.getsize(os.path.join(self.dir, pr.FIG_THROUGHPUT_UTIL)), 0)
+        with open(os.path.join(self.dir, pr.TABLE_METRICS), encoding="utf-8") as handle:
+            table = list(csv.DictReader(handle))
+        self.assertEqual([row["u_sender"] for row in table], ["", ""])
 
     def test_main_without_csv_files(self):
         """An empty results folder writes nothing and returns 1."""

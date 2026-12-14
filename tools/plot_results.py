@@ -56,6 +56,8 @@ TABLE_E4 = "table_e4.csv"
 TABLE_METRICS = "table_metrics.csv"
 FIG_SIZE_WIDE = (7, 4.5)
 FIG_SIZE_NARROW = (5.5, 4.5)
+FIG_SIZE_TWO_PANEL = (10, 4.5)
+BAR_HEADROOM = 1.1  # extra space above the tallest bar, as a factor of the y-axis top
 GRID_ALPHA = 0.3
 MODE_COLORS = {MODE_STOPWAIT: "tab:blue", MODE_PIPELINE: "tab:green"}
 E4_SETUPS = ("localhost", "lan")
@@ -193,24 +195,34 @@ def plot_latency(series, results_dir):
 
 
 def plot_throughput_util(series, results_dir, with_util):
-    """Plot Figure 2 (E2): throughput (left axis) and optional U_sender (right) vs message size."""
+    """Plot Figure 2 (E2): throughput and, if a link speed is given, U_sender vs message size.
+
+    The two values are drawn in separate panels: with a fixed client count they grow in
+    proportion, so on twin axes one curve would hide the other.
+    """
     xs = [n for n, _ in series]
-    fig, ax = plt.subplots(figsize=FIG_SIZE_WIDE)
-    lines = ax.plot(xs, [m["throughput_bps"] / BITS_PER_MEGABIT for _, m in series],
-                    marker="o", color="tab:blue", label="Throughput")
+    if with_util:
+        fig, (ax, ax_util) = plt.subplots(1, 2, figsize=FIG_SIZE_TWO_PANEL)
+    else:
+        fig, ax = plt.subplots(figsize=FIG_SIZE_WIDE)
+    ax.plot(xs, [m["throughput_bps"] / BITS_PER_MEGABIT for _, m in series],
+            marker="o", color="tab:blue")
     ax.set_xlabel("Message size (characters)")
-    ax.set_ylabel("Throughput (Mbit/s)", color="tab:blue")
+    ax.set_ylabel("Throughput (Mbit/s)")
     ax.set_xticks(xs)
     ax.grid(True, alpha=GRID_ALPHA)
     if with_util:
-        ax2 = ax.twinx()
-        lines += ax2.plot(xs, [nan_if_none(m["u_sender"]) * PERCENT for _, m in series], marker="s",
-                          color="tab:orange", label="U_sender")
-        ax2.set_ylabel("Sender utilization U_sender (%)", color="tab:orange")
-        ax.set_title("E2: throughput and sender utilization vs message size (stop-and-wait)")
+        ax.set_title("Throughput")
+        ax_util.plot(xs, [nan_if_none(m["u_sender"]) * PERCENT for _, m in series],
+                     marker="s", color="tab:orange")
+        ax_util.set_xlabel("Message size (characters)")
+        ax_util.set_ylabel("Sender utilization U_sender (%)")
+        ax_util.set_title("Sender utilization")
+        ax_util.set_xticks(xs)
+        ax_util.grid(True, alpha=GRID_ALPHA)
+        fig.suptitle("E2: throughput and sender utilization vs message size (stop-and-wait)")
     else:
         ax.set_title("E2: throughput vs message size (stop-and-wait)")
-    ax.legend(lines, [line.get_label() for line in lines], loc="upper left")
     save_figure(fig, results_dir, FIG_THROUGHPUT_UTIL)
 
 
@@ -221,6 +233,7 @@ def plot_stopwait_vs_pipeline(by_mode, results_dir):
     bars = ax.bar(modes, [by_mode[mode]["throughput_bps"] / BITS_PER_MEGABIT for mode in modes],
                   color=[MODE_COLORS[mode] for mode in modes])
     ax.bar_label(bars, fmt="%.3f")
+    ax.set_ylim(top=ax.get_ylim()[1] * BAR_HEADROOM)  # room for the value labels
     ax.set_xlabel("Sending mode")
     ax.set_ylabel("Throughput (Mbit/s)")
     ax.set_title("E3: stop-and-wait vs pipeline")
